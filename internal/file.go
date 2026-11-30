@@ -53,6 +53,9 @@ type FileHandle struct {
 
 	blockCacheLastOffset       int64
 	blockCacheReadAheadEnabled bool
+	blockCacheReadAheadOffset  uint64
+	blockCacheMissed           bool
+	blockCacheStreaming        bool
 
 	// parallel read
 	buffers           []*S3ReadBuffer // prefetch buffers
@@ -240,7 +243,7 @@ func (fh *FileHandle) WriteFile(offset int64, data []byte) (err error) {
 	fh.writeCachePurgeInit.Do(func() {
 		bc := fh.inode.fs.blockCache
 		if bc != nil {
-			go bc.RemoveCache(fh.inode)
+			bc.RemoveCache(fh.inode)
 		}
 	})
 
@@ -565,7 +568,12 @@ func (fh *FileHandle) readFileBlockCache(
 	}
 
 	bc := fh.inode.fs.blockCache
-	cache, cacheOff := bc.Get(fh, uint64(offset))
+	if offset != fh.blockCacheLastOffset {
+		fh.blockCacheMissed = false
+		fh.blockCacheReadAheadOffset = 0
+	}
+	cache, cacheOff, miss := bc.Get(fh, uint64(offset))
+	fh.blockCacheMissed = fh.blockCacheMissed || miss
 	if cache.Err != nil {
 		err = cache.Err
 		fuseLog.Errorf("readFileBlockCache (%s: %v(+%v)/%v): %v",
@@ -579,46 +587,54 @@ func (fh *FileHandle) readFileBlockCache(
 	assert(bytesRead > 0, "zero bytes read")
 	copy(buf[:bytesRead], cachedData[:bytesRead])
 
-	if AbsInt64(offset-fh.blockCacheLastOffset) < int64(bc.blockSize)*2 {
+	if offset == fh.blockCacheLastOffset {
 		fh.seqReadAmount += uint64(bytesRead)
-		if fh.seqReadAmount >= uint64(readAheadChunk) {
-			if !fh.blockCacheReadAheadEnabled {
-				fh.blockCacheReadAheadEnabled = true
-				fuseLog.Infof("enable block cache read ahead for %s",
-					*fh.inode.FullName())
-			}
-		}
 	} else {
-		fh.seqReadAmount = 0
-		if fh.blockCacheReadAheadEnabled {
-			fh.blockCacheReadAheadEnabled = false
-			fuseLog.Infof("disable block cache read ahead for %s",
-				*fh.inode.FullName())
-		}
+		fh.seqReadAmount = uint64(bytesRead)
 	}
+	fh.blockCacheReadAheadEnabled = fh.seqReadAmount >= uint64(readAheadChunk)
 	fh.blockCacheLastOffset = offset + int64(bytesRead)
 	if fh.blockCacheReadAheadEnabled {
-		fh.startBlockCacheReadAhead(uint64(offset))
+		if fh.inode.Attributes.Size > uint64(bc.capacity)*bc.blockSize {
+			// A cold scan larger than the cache cannot retain the whole file
+			// for another pass. Switch to pooled streaming at a batch boundary,
+			// after consuming the data already requested by the cache. Warm
+			// ranges keep using the cache until a demand miss occurs.
+			if fh.blockCacheMissed && uint64(fh.blockCacheLastOffset) >= cache.readEnd {
+				fh.blockCacheStreaming = true
+			}
+		} else {
+			fh.startBlockCacheReadAhead(uint64(fh.blockCacheLastOffset))
+		}
 	}
 
 	return
 }
 
 func (fh *FileHandle) startBlockCacheReadAhead(offset uint64) {
-	CHUNK := uint64(readAheadChunk)
-	offset = (offset + CHUNK - 1) / CHUNK * CHUNK
-	maxOffset := MinUInt64(
-		fh.inode.Attributes.Size, offset+uint64(maxReadAhead))
 	bc := fh.inode.fs.blockCache
-	for offset+CHUNK <= maxOffset {
-		if !bc.StartReadAhead(fh, offset, CHUNK) {
+	fileSize := blockCacheFileSize(fh.inode)
+	if offset >= fileSize {
+		return
+	}
+	// Align batches to cache blocks, including non-default block sizes. Keep
+	// half the cache for demand reads/history instead of evicting imminent data
+	// with the old fixed 400MiB window.
+	chunk := uint64(bc.readAheadBlocks) * bc.blockSize
+	window := min(uint64(maxReadAhead), uint64(bc.capacity/2)*bc.blockSize)
+	maxOffset := offset + min(window, fileSize-offset)
+	fh.blockCacheReadAheadOffset = max(fh.blockCacheReadAheadOffset, offset/chunk*chunk)
+	for fh.blockCacheReadAheadOffset < fileSize {
+		start := fh.blockCacheReadAheadOffset
+		end := start + min(chunk, fileSize-start)
+		if end > maxOffset || !bc.StartReadAhead(fh, start, end-start) {
 			return
 		}
-		offset += CHUNK
+		fh.blockCacheReadAheadOffset = end
 	}
 }
 
-// close all readahead buffers and clear the buffer varaible
+// close all readahead buffers and clear the buffer variable
 func (fh *FileHandle) closeAllBuffers() {
 	if fh.buffers != nil {
 		for _, b := range fh.buffers {
@@ -632,7 +648,21 @@ func (fh *FileHandle) readFile(offset int64, buf []byte) (bytesRead int, err err
 	fs := fh.inode.fs
 
 	if fs.blockCache != nil {
-		return fh.readFileBlockCache(offset, buf)
+		if fh.blockCacheStreaming && offset != fh.blockCacheLastOffset {
+			// A seek starts a new access pattern. Restore caching for random
+			// reads and release the sequential stream's speculative buffers.
+			fh.closeAllBuffers()
+			if fh.reader != nil {
+				fh.reader.Close()
+				fh.reader = nil
+			}
+			fh.seqReadAmount = 0
+			fh.blockCacheStreaming = false
+		}
+		if !fh.blockCacheStreaming {
+			return fh.readFileBlockCache(offset, buf)
+		}
+		defer func() { fh.blockCacheLastOffset = offset + int64(bytesRead) }()
 	}
 
 	if fs.flags.DebugFuse {
