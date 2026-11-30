@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jacobsa/fuse"
+	"syscall"
 )
 
 type Capabilities struct {
@@ -467,7 +467,7 @@ func (e StorageBackendInitError) HeadBlob(param *HeadBlobInput) (*HeadBlobOutput
 			ContentType: PString("text/plain"),
 		}, nil
 	} else {
-		return nil, fuse.ENOENT
+		return nil, syscall.ENOENT
 	}
 }
 
@@ -519,7 +519,7 @@ func (e StorageBackendInitError) GetBlob(param *GetBlobInput) (*GetBlobOutput, e
 			Body: io.NopCloser(strings.NewReader(errStr)),
 		}, nil
 	} else {
-		return nil, fuse.ENOENT
+		return nil, syscall.ENOENT
 	}
 }
 

@@ -16,11 +16,12 @@ package internal
 
 import (
 	"fmt"
+	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
-	"github.com/jacobsa/fuse"
 	"github.com/shirou/gopsutil/v3/process"
 )
 
@@ -182,7 +183,15 @@ func Dup(value []byte) []byte {
 
 func TryUnmount(mountPoint string) (err error) {
 	for i := 0; i < 20; i++ {
-		err = fuse.Unmount(mountPoint)
+		err = syscall.Unmount(mountPoint, 0)
+		if err != nil {
+			for _, helper := range []string{"fusermount3", "fusermount"} {
+				if binary, lookupErr := exec.LookPath(helper); lookupErr == nil {
+					err = exec.Command(binary, "-u", mountPoint).Run()
+					break
+				}
+			}
+		}
 		if err != nil {
 			time.Sleep(time.Second)
 		} else {

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
-	"github.com/jacobsa/fuse/fuseops"
 	"github.com/pbnjay/memory"
 )
 
@@ -24,7 +23,7 @@ const blockCacheReadAllSize = 20 * 1024 * 1024 // 20MiB
 const maxPrefetchThreads = int32(16)
 
 type cacheKey struct {
-	inode fuseops.InodeID
+	inode uint64
 	blkID uint64 // ID of the block (offset div by BLOCK_SIZE)
 }
 
@@ -86,7 +85,7 @@ func (bc *BlockCache) RemoveCache(inode *Inode) {
 	defer bc.mu.Unlock()
 
 	for _, key = range bc.lru.Keys() {
-		if key.inode == inode.ID {
+		if key.inode == inode.StableAttr().Ino {
 			keys = append(keys, key)
 		}
 	}
@@ -348,7 +347,7 @@ func (bc *BlockCache) getOrAllocateMany2(
 	bc.mu.RLock()
 
 	for i := 0; i < num; i++ {
-		key := cacheKey{inode.ID, blkID + uint64(i)}
+		key := cacheKey{inode.StableAttr().Ino, blkID + uint64(i)}
 		assert(key.blkID*bc.blockSize < inode.Attributes.Size,
 			"block exceeds file size")
 
@@ -394,7 +393,7 @@ func (bc *BlockCache) getOrAllocateMany2(
 
 // remove a cache entry, usually used due to read error
 func (bc *BlockCache) Remove(inode *Inode, offset uint64) {
-	key := cacheKey{inode.ID, offset / bc.blockSize}
+	key := cacheKey{inode.StableAttr().Ino, offset / bc.blockSize}
 	bc.mu.Lock()
 	bc.lru.Remove(key)
 	bc.mu.Unlock()

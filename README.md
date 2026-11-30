@@ -74,39 +74,34 @@ enabled independently:
 goofys --async-dio --async-reads --readdirplus bucket /mountpoint
 ```
 
-# Inode cache eviction
+# Filesystem caching and diagnostics
 
-By default, goofys checks once a minute for unreferenced cached inodes
-that have been idle for five minutes. Set `--inode-cache-ttl` to change
-the idle timeout, or use `--inode-cache-ttl 0` to disable eviction.
-This timeout is independent of `--stat-cache-ttl` and `--type-cache-ttl`.
+Goofys uses `github.com/hanwen/go-fuse/v2/fs`. go-fuse owns the live inode
+namespace, lookup references, open handle registration, and directory offsets.
+Nodes are discovered on lookup and released when the kernel forgets them.
+Directory listings cache object metadata without constructing a parallel inode tree.
 
-Eviction removes cached files and empty directories without deleting
-objects from storage. Later lookups reload objects that still exist and
-return a missing-file error for objects deleted outside goofys. Referenced
-inodes, open files, and directories being listed are protected. An active
-directory listing also protects its children to preserve listing offsets.
-Busy entries are retried on later sweeps, so the timeout is not a strict
-memory limit. Referenced inodes remain until the kernel releases them.
+`--attr-cache-ttl` defaults to `1s` and controls metadata freshness,
+directory-entry caching, and go-fuse's `EntryTimeout` and `AttrTimeout`. The former
+`--inode-cache-ttl` option and custom inode eviction worker have been removed.
+Kernel-held nodes remain live until FORGET;
+this timeout is not a strict limit on process memory.
 
-Send `kill -HUP <pid>` to the mounted goofys process to write a JSON state
-dump. The log reports the path to `goofys-state-*.json` in the process's
-temporary directory (`TMPDIR`, or usually `/tmp`). The file is readable only
-by its owner. It contains inode IDs, parent/child relationships, reference
-counts, idle timestamps, open handles, eviction settings, and memory counts.
-The snapshot is best effort: busy inodes are marked `busy` and have partial
-details, and entries removed during collection are marked accordingly.
-SIGHUP keeps the mount running. SIGUSR1 still reports inode counts and
-requests memory reclamation.
+Send `kill -HUP <pid>` to write a JSON state dump in the process's temporary
+directory (`TMPDIR`, or usually `/tmp`). The owner-only file includes a count of
+nodes in the library tree, goroutine count, and Go heap statistics. It does not
+maintain a second registry of inode references or handles for diagnostics.
+SIGHUP keeps the mount running. SIGUSR1 reports node counts and requests memory
+reclamation.
 
-Applications using `NewGoofys` directly can enable eviction through
-`FlagStorage.InodeCacheTTL` and must call `Destroy` when finished. The FUSE
-server calls `Destroy` on unmount; canceling the constructor context also
-stops the eviction worker.
+The public `Mount` function returns a `*fuse.Server`; call `Wait()` to wait for
+unmounting. Canceling the supplied context requests an unmount. `NewGoofys`
+initializes the node filesystem; `MountServer` mounts and serves it. `Destroy`
+is retained for source compatibility and has no background worker to stop.
 
 # Benchmark
 
-Using `--stat-cache-ttl 1s --type-cache-ttl 1s` for goofys
+Using `--attr-cache-ttl 1s` for goofys
 `-ostat_cache_expire=1` for s3fs to simulate cold runs. Detail for the
 benchmark can be found in
 [bench.sh](https://github.com/voyvodov/goofys/blob/master/bench/bench.sh). [Raw data](https://github.com/voyvodov/goofys/blob/master/bench/)
@@ -208,4 +203,4 @@ The purpose of this was to [simplify the process described here](https://github.
       [Google Cloud Storage](https://cloud.google.com/storage/). Goofys
       borrowed some skeleton code from this project.
   * [RustFS](https://rustfs.com/) is used for local and CI S3 tests
-  * [fuse binding](https://github.com/jacobsa/fuse), also used by `gcsfuse`
+  * [go-fuse/v2](https://github.com/hanwen/go-fuse), using its higher-level `fs` API

@@ -21,18 +21,14 @@ import (
 	"fmt"
 	"math/rand"
 	"net/url"
-	"runtime/debug"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws/awserr"
-
-	"github.com/jacobsa/fuse"
-	"github.com/jacobsa/fuse/fuseops"
-	"github.com/jacobsa/fuse/fuseutil"
+	gofs "github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
 
 	"net/http"
 
@@ -49,54 +45,25 @@ import (
 // close-to-open.
 
 type Goofys struct {
-	fuseutil.NotImplementedFileSystem
 	bucket string
 
 	flags *FlagStorage
-
-	umask uint32
 
 	gcsS3     bool
 	rootAttrs InodeAttributes
 
 	bufferPool *BufferPool
 
-	// A lock protecting the state of the file system struct itself (distinct
-	// from per-inode locks). Make sure to see the notes on lock ordering above.
-	mu sync.RWMutex
-
-	// The next inode ID to hand out. We assume that this will never overflow,
-	// since even if we were handing out inode IDs at 4 GHz, it would still take
-	// over a century to do so.
-	//
-	// GUARDED_BY(mu)
-	nextInodeID fuseops.InodeID
-
-	// The collection of live inodes, keyed by inode ID. No ID less than
-	// fuseops.RootInodeID is ever used.
-	//
-	// INVARIANT: For all keys k, fuseops.RootInodeID <= k < nextInodeID
-	// INVARIANT: For all keys k, inodes[k].ID() == k
-	// INVARIANT: inodes[fuseops.RootInodeID] is missing or of type inode.DirInode
-	// INVARIANT: For all v, if IsDirName(v.Name()) then v is inode.DirInode
-	//
-	// GUARDED_BY(mu)
-	inodes map[fuseops.InodeID]*Inode
-
-	nextHandleID fuseops.HandleID
-	dirHandles   map[fuseops.HandleID]*DirHandle
-
-	fileHandles map[fuseops.HandleID]*FileHandle
+	// namespaceMu serializes storage mutations with node discovery. go-fuse
+	// owns the tree, node identities, lookup references, and open handles.
+	namespaceMu sync.RWMutex
+	root        *Inode
+	raw         fuse.RawFileSystem
 
 	replicators *Ticket
 	restorers   *Ticket
 
-	forgotCnt uint32
-
-	blockCache     *BlockCache
-	evictionCancel context.CancelFunc
-	evictionDone   chan struct{}
-	activeSlurps   int // guarded by mu; subtree listings temporarily release inode locks
+	blockCache *BlockCache
 }
 
 var s3Log = GetLogger("s3")
@@ -180,7 +147,6 @@ func newGoofys(ctx context.Context, bucket string, flags *FlagStorage,
 	fs := &Goofys{
 		bucket: bucket,
 		flags:  flags,
-		umask:  0122,
 	}
 
 	if flags.BlockReadCache {
@@ -227,26 +193,16 @@ func newGoofys(ctx context.Context, bucket string, flags *FlagStorage,
 
 	fs.bufferPool = BufferPool{}.Init()
 
-	fs.nextInodeID = fuseops.RootInodeID + 1
-	fs.inodes = make(map[fuseops.InodeID]*Inode)
 	root := NewInode(fs, nil, PString(""))
-	root.ID = fuseops.RootInodeID
 	root.ToDir()
 	root.dir.cloud = cloud
 	root.dir.mountPrefix = prefix
 	root.Attributes.Mtime = fs.rootAttrs.Mtime
-
-	fs.inodes[fuseops.RootInodeID] = root
-	fs.addDotAndDotDot(root)
-
-	fs.nextHandleID = 1
-	fs.dirHandles = make(map[fuseops.HandleID]*DirHandle)
-
-	fs.fileHandles = make(map[fuseops.HandleID]*FileHandle)
+	fs.root = root
+	fs.raw = gofs.NewNodeFS(root, fs.NodeOptions())
 
 	fs.replicators = Ticket{Total: 16}.Init()
 	fs.restorers = Ticket{Total: 20}.Init()
-	fs.startInodeEviction(ctx)
 
 	return fs
 }
@@ -278,106 +234,29 @@ func RandStringBytesMaskImprSrc(n int) string {
 }
 
 func (fs *Goofys) SigUsr1() {
-	fs.mu.RLock()
-
-	log.Infof("forgotten: %v inodes", fs.forgotCnt)
-	log.Infof("remaining: %v inodes", len(fs.inodes))
-	fs.mu.RUnlock()
-	debug.FreeOSMemory()
+	ctx := context.Background()
+	fs.evictInodes(ctx)
 }
 
+// InodeCount reports the current library tree without retaining a second registry.
 func (fs *Goofys) InodeCount() int {
-	fs.mu.RLock()
-	defer fs.mu.RUnlock()
-	return len(fs.inodes)
+	var count func(*gofs.Inode) int
+	count = func(n *gofs.Inode) int {
+		result := 1
+		for _, child := range n.Children() {
+			result += count(child)
+		}
+		return result
+	}
+	if fs.root == nil {
+		return 0
+	}
+	return count(&fs.root.Inode)
 }
 
-// collectUnreferencedDescendants walks the directory tree under inode,
-// collecting unreferenced (refcnt == 0) descendant inodes. The root
-// inode itself is always included. Stops recursion at referenced
-// children — they are the kernel's responsibility and their subtrees
-// will be cleaned when those children are eventually forgotten.
-// Acquires each directory's inode.mu and fs.mu to snapshot its
-// unreferenced children safely, then releases both before recursing.
-// Must NOT hold fs.mu (lock ordering: inode.mu before fs.mu).
-func (fs *Goofys) collectUnreferencedDescendants(inode *Inode, result *[]*Inode) {
-	*result = append(*result, inode)
-	if !inode.isDir() {
-		return
-	}
-
-	inode.mu.Lock()
-	fs.mu.RLock()
-	var children []*Inode
-	for _, child := range inode.dir.Children {
-		if *child.Name == "." || *child.Name == ".." {
-			continue
-		}
-		if child.refcnt == 0 {
-			children = append(children, child)
-		}
-	}
-	fs.mu.RUnlock()
-	inode.mu.Unlock()
-
-	for _, child := range children {
-		fs.collectUnreferencedDescendants(child, result)
-	}
-}
-
-// removeInodeFromMap removes inode and its unreferenced descendants
-// from fs.inodes. Walks the tree without fs.mu to respect lock
-// ordering, then batch-deletes under fs.mu. Referenced descendants
-// are kept — they remain reachable through their parent's Children
-// and will be cleaned when the kernel sends ForgetInode for them.
-// Must NOT hold fs.mu.
-func (fs *Goofys) removeInodeFromMap(inode *Inode) {
-	fs.mu.RLock()
-	parent := inode.Parent
-	fs.mu.RUnlock()
-	var toRemove []*Inode
-	fs.collectUnreferencedDescendants(inode, &toRemove)
-
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.inodes[inode.ID] != inode || inode.refcnt != 0 || inode.Parent != parent {
-		return
-	}
-	removed := make(map[*Inode]bool)
-	for _, n := range toRemove {
-		if fs.inodes[n.ID] != n || n.refcnt != 0 || atomic.LoadInt32(&n.fileHandles) != 0 {
-			continue
-		}
-		if n != inode && !removed[n.Parent] {
-			continue
-		}
-		inUse := false
-		for _, dh := range fs.dirHandles {
-			if dh.inode == n {
-				inUse = true
-				break
-			}
-		}
-		if inUse {
-			continue
-		}
-		delete(fs.inodes, n.ID)
-		fs.forgotCnt++
-		removed[n] = true
-	}
-}
-
-// Find the given inode. Panic if it doesn't exist.
-//
-// RLOCKS_REQUIRED(fs.mu)
-func (fs *Goofys) getInodeOrDie(id fuseops.InodeID) (inode *Inode) {
-	inode = fs.inodes[id]
-	if inode == nil {
-		panic(fmt.Sprintf("Unknown inode: %v", id))
-	}
-
-	return
-}
+// Destroy is retained for callers constructing an unmounted filesystem.
+// Node and handle lifetimes are managed by go-fuse.
+func (fs *Goofys) Destroy() {}
 
 type Mount struct {
 	// Mount Point relative to goofys's root mount.
@@ -387,238 +266,16 @@ type Mount struct {
 	mounted bool
 }
 
-func (fs *Goofys) mount(mp *Inode, b *Mount) {
-	if b.mounted {
-		return
-	}
-
-	name := strings.Trim(b.name, "/")
-
-	// create path for the mount. AttrTime is set to timeMax so
-	// they will never expire and be removed. But DirTime is not
-	// so we will still consult the underlining cloud for listing
-	// (which will then be merged with the cached result)
-
-	for {
-		idx := strings.Index(name, "/")
-		if idx == -1 {
-			break
-		}
-		dirName := name[0:idx]
-		name = name[idx+1:]
-
-		mp.mu.Lock()
-		dirInode := mp.findChildUnlocked(dirName)
-		if dirInode == nil {
-			fs.mu.Lock()
-
-			dirInode = NewInode(fs, mp, &dirName)
-			dirInode.ToDir()
-			dirInode.AttrTime = timeMax
-
-			fs.insertInode(mp, dirInode)
-			fs.mu.Unlock()
-		}
-		mp.mu.Unlock()
-		mp = dirInode
-	}
-
-	mp.mu.Lock()
-	defer mp.mu.Unlock()
-
-	prev := mp.findChildUnlocked(name)
-	if prev == nil {
-		mountInode := NewInode(fs, mp, &name)
-		mountInode.ToDir()
-		mountInode.dir.cloud = b.cloud
-		mountInode.dir.mountPrefix = b.prefix
-		mountInode.AttrTime = timeMax
-
-		fs.mu.Lock()
-		defer fs.mu.Unlock()
-
-		fs.insertInode(mp, mountInode)
-		prev = mountInode
-	} else {
-		if !prev.isDir() {
-			panic(fmt.Sprintf("inode %v is not a directory", *prev.FullName()))
-		}
-
-		// This inode might have some cached data from a parent mount.
-		// Clear this cache by resetting the DirTime.
-		// Note: resetDirTimeRec should be called without holding the lock.
-		prev.resetDirTimeRec()
-		prev.mu.Lock()
-		defer prev.mu.Unlock()
-		prev.dir.cloud = b.cloud
-		prev.dir.mountPrefix = b.prefix
-		prev.AttrTime = timeMax
-
-	}
-	fuseLog.Infof("mounted /%v", *prev.FullName())
-	b.mounted = true
-}
-
-func (fs *Goofys) MountAll(mounts []*Mount) {
-	fs.mu.RLock()
-	root := fs.getInodeOrDie(fuseops.RootInodeID)
-	fs.mu.RUnlock()
-
-	for _, m := range mounts {
-		fs.mount(root, m)
-	}
-}
-
-func (fs *Goofys) Mount(mount *Mount) {
-	fs.mu.RLock()
-	root := fs.getInodeOrDie(fuseops.RootInodeID)
-	fs.mu.RUnlock()
-	fs.mount(root, mount)
-}
-
-func (fs *Goofys) Unmount(mountPoint string) {
-	fs.mu.RLock()
-	mp := fs.getInodeOrDie(fuseops.RootInodeID)
-	fs.mu.RUnlock()
-
-	fuseLog.Infof("Attempting to unmount %v", mountPoint)
-	path := strings.Split(strings.Trim(mountPoint, "/"), "/")
-	for _, localName := range path {
-		dirInode := mp.findChild(localName)
-		if dirInode == nil || !dirInode.isDir() {
-			fuseLog.Errorf("Failed to find directory:%v while unmounting %v. "+
-				"Ignoring the unmount operation.", localName, mountPoint)
-			return
-		}
-		mp = dirInode
-	}
-	mp.ResetForUnmount()
-}
-
-func (fs *Goofys) StatFS(
-	ctx context.Context,
-	op *fuseops.StatFSOp) (err error) {
-
-	const blockSize = 4096
-	const totalSpace = 1 * 1024 * 1024 * 1024 * 1024 * 1024 // 1PB
-	const totalBlocks = totalSpace / blockSize
-	const iNodes = 1 * 1000 * 1000 * 1000 // 1 billion
-	op.BlockSize = blockSize
-	op.Blocks = totalBlocks
-	op.BlocksFree = totalBlocks
-	op.BlocksAvailable = totalBlocks
-	op.IoSize = 1 * 1024 * 1024 // 1MB
-	op.Inodes = iNodes
-	op.InodesFree = iNodes
-	return
-}
-
-func (fs *Goofys) GetInodeAttributes(
-	ctx context.Context,
-	op *fuseops.GetInodeAttributesOp) (err error) {
-
-	fs.mu.RLock()
-	inode := fs.getInodeOrDie(op.Inode)
-	fs.mu.RUnlock()
-
-	attr, err := inode.GetAttributes()
-	if err == nil {
-		op.Attributes = *attr
-		op.AttributesExpiration = time.Now().Add(fs.flags.StatCacheTTL)
-	}
-
-	return
-}
-
-func (fs *Goofys) GetXattr(ctx context.Context,
-	op *fuseops.GetXattrOp) (err error) {
-	fs.mu.RLock()
-	inode := fs.getInodeOrDie(op.Inode)
-	fs.mu.RUnlock()
-
-	value, err := inode.GetXattr(op.Name)
-	if err != nil {
-		return
-	}
-
-	op.BytesRead = len(value)
-
-	if len(op.Dst) != 0 {
-		if len(op.Dst) < op.BytesRead {
-			return syscall.ERANGE
-		}
-
-		copy(op.Dst, value)
-	}
-	return
-}
-
-func (fs *Goofys) ListXattr(ctx context.Context,
-	op *fuseops.ListXattrOp) (err error) {
-	fs.mu.RLock()
-	inode := fs.getInodeOrDie(op.Inode)
-	fs.mu.RUnlock()
-	var xattrs []string
-
-	// If the inode is the root inode, we don't need to call ListXattr on it, because the root inode is a virtual directory and doesn't have any xattrs.
-	// We can just return an empty list of xattrs.
-	if inode.ID != 1 {
-		xattrs, err = inode.ListXattr()
-	}
-
-	ncopied := 0
-
-	for _, name := range xattrs {
-		buf := op.Dst[ncopied:]
-		nlen := len(name) + 1
-
-		if nlen <= len(buf) {
-			copy(buf, name)
-			ncopied += nlen
-			buf[nlen-1] = '\x00'
-		}
-
-		op.BytesRead += nlen
-	}
-
-	if len(op.Dst) != 0 && ncopied < op.BytesRead {
-		err = syscall.ERANGE
-	}
-
-	return
-}
-
-func (fs *Goofys) RemoveXattr(ctx context.Context,
-	op *fuseops.RemoveXattrOp) (err error) {
-	fs.mu.RLock()
-	inode := fs.getInodeOrDie(op.Inode)
-	fs.mu.RUnlock()
-
-	err = inode.RemoveXattr(op.Name)
-
-	return
-}
-
-func (fs *Goofys) SetXattr(ctx context.Context,
-	op *fuseops.SetXattrOp) (err error) {
-	fs.mu.RLock()
-	inode := fs.getInodeOrDie(op.Inode)
-	fs.mu.RUnlock()
-
-	err = inode.SetXattr(op.Name, op.Value, op.Flags)
-	return
-}
-
 func mapHTTPError(status int) error {
 	switch status {
 	case 400:
-		return fuse.EINVAL
+		return syscall.EINVAL
 	case 401:
 		return syscall.EACCES
 	case 403:
 		return syscall.EACCES
 	case 404:
-		return fuse.ENOENT
+		return syscall.ENOENT
 	case 405:
 		return syscall.ENOTSUP
 	case http.StatusConflict:
@@ -645,7 +302,7 @@ func mapAwsError(err error) error {
 		case "NoSuchBucket":
 			return syscall.ENXIO
 		case "BucketAlreadyOwnedByYou":
-			return fuse.EEXIST
+			return syscall.EEXIST
 		}
 
 		if reqErr, ok := err.(awserr.RequestFailure); ok {
@@ -669,707 +326,10 @@ func mapAwsError(err error) error {
 	}
 }
 
-func (fs *Goofys) allocateInodeID() (id fuseops.InodeID) {
-	id = fs.nextInodeID
-	fs.nextInodeID++
-	return
-}
-
 func expired(cache time.Time, ttl time.Duration) bool {
 	now := time.Now()
 	if cache.After(now) {
 		return false
 	}
 	return !cache.Add(ttl).After(now)
-}
-
-func (fs *Goofys) LookUpInode(
-	ctx context.Context,
-	op *fuseops.LookUpInodeOp) (err error) {
-
-	var inode *Inode
-	var ok bool
-	defer func() { fuseLog.Debugf("<-- LookUpInode %v %v %v", op.Parent, op.Name, err) }()
-
-	fs.mu.RLock()
-	parent := fs.getInodeOrDie(op.Parent)
-	fs.mu.RUnlock()
-
-	parent.mu.Lock()
-	inode = parent.findChildUnlocked(op.Name)
-	if inode != nil {
-		ok = true
-		fs.mu.Lock()
-		inode.Ref()
-		fs.mu.Unlock()
-
-		if expired(inode.AttrTime, fs.flags.StatCacheTTL) {
-			ok = false
-			if atomic.LoadInt32(&inode.fileHandles) != 0 {
-				// we have an open file handle, object
-				// in S3 may not represent the true
-				// state of the file anyway, so just
-				// return what we know which is
-				// potentially more accurate
-				ok = true
-			} else {
-				inode.logFuse("lookup expired")
-			}
-		}
-	} else {
-		ok = false
-	}
-	parent.mu.Unlock()
-
-	if !ok {
-		var newInode *Inode
-
-		newInode, err = parent.LookUp(op.Name)
-		if err == fuse.ENOENT && inode != nil && inode.isDir() {
-			// we may not be able to look up an implicit
-			// dir if all the children are removed, so we
-			// just pretend this dir is still around
-			err = nil
-		} else if err != nil {
-			if inode != nil {
-				// just kidding! pretend we didn't up the ref
-				parent.mu.Lock()
-				fs.mu.Lock()
-				stale := inode.DeRef(1)
-				if stale && parent.findChildUnlocked(op.Name) == inode {
-					parent.removeChildUnlocked(inode)
-					inode.Parent = nil
-				}
-				fs.mu.Unlock()
-				parent.mu.Unlock()
-
-				if stale {
-					fs.removeInodeFromMap(inode)
-				}
-			}
-			return err
-		}
-
-		if inode == nil {
-			parent.mu.Lock()
-			// check again if it's there, could have been
-			// added by another lookup or readdir
-			inode = parent.findChildUnlocked(op.Name)
-			if inode == nil {
-				fs.mu.Lock()
-				inode = newInode
-				fs.insertInode(parent, inode)
-				fs.mu.Unlock()
-			} else {
-				fs.mu.Lock()
-				inode.Ref()
-				fs.mu.Unlock()
-			}
-			parent.mu.Unlock()
-		} else {
-			inode.mu.Lock()
-
-			if newInode != nil {
-				// if only size changed, kernel seems to
-				// automatically drop cache
-				if !inode.Attributes.Equal(newInode.Attributes) {
-					inode.logFuse("invalidate cache because attributes changed", inode.Attributes, newInode.Attributes)
-					inode.invalidateCache = true
-				} else if inode.knownETag != nil &&
-					newInode.knownETag != nil &&
-					*inode.knownETag != *newInode.knownETag {
-					// if this is a new file (ie:
-					// inode.knownETag is nil),
-					// then prefer to read our own
-					// write then reading updated
-					// data
-					inode.logFuse("invalidate cache because etag changed", *inode.knownETag, *newInode.knownETag)
-					inode.invalidateCache = true
-				}
-
-				if newInode.Attributes.Mtime.IsZero() {
-					// this can happen if it's an
-					// implicit dir, use the last
-					// known value
-					newInode.Attributes.Mtime = inode.Attributes.Mtime
-				}
-				inode.Attributes = newInode.Attributes
-				inode.knownETag = newInode.knownETag
-			}
-			inode.AttrTime = time.Now()
-
-			inode.mu.Unlock()
-		}
-	}
-
-	op.Entry.Child = inode.ID
-	op.Entry.Attributes = inode.InflateAttributes()
-	op.Entry.AttributesExpiration = time.Now().Add(fs.flags.StatCacheTTL)
-	op.Entry.EntryExpiration = time.Now().Add(fs.flags.TypeCacheTTL)
-
-	return
-}
-
-// LOCKS_REQUIRED(fs.mu)
-// LOCKS_REQUIRED(parent.mu)
-func (fs *Goofys) insertInode(parent *Inode, inode *Inode) {
-	inode.lastUsed = time.Now()
-	addInode := false
-	if *inode.Name == "." {
-		inode.ID = parent.ID
-	} else if *inode.Name == ".." {
-		inode.ID = fuseops.InodeID(fuseops.RootInodeID)
-		if parent.Parent != nil {
-			inode.ID = parent.Parent.ID
-		}
-	} else {
-		if inode.ID != 0 {
-			panic(fmt.Sprintf("inode id is set: %v %v", *inode.Name, inode.ID))
-		}
-		inode.ID = fs.allocateInodeID()
-		addInode = true
-	}
-	parent.insertChildUnlocked(inode)
-	if addInode {
-		fs.inodes[inode.ID] = inode
-
-		// if we are inserting a new directory, also create
-		// the child . and ..
-		if inode.isDir() {
-			fs.addDotAndDotDot(inode)
-		}
-	}
-}
-
-func (fs *Goofys) addDotAndDotDot(dir *Inode) {
-	dot := NewInode(fs, dir, PString("."))
-	dot.ToDir()
-	dot.AttrTime = timeMax
-	fs.insertInode(dir, dot)
-
-	dot = NewInode(fs, dir, PString(".."))
-	dot.ToDir()
-	dot.AttrTime = timeMax
-	fs.insertInode(dir, dot)
-}
-
-func (fs *Goofys) ForgetInode(
-	ctx context.Context,
-	op *fuseops.ForgetInodeOp) (err error) {
-	for {
-		fs.mu.RLock()
-		inode := fs.inodes[op.Inode]
-		if inode == nil {
-			fs.mu.RUnlock()
-			return nil
-		}
-		parent := inode.Parent
-		fs.mu.RUnlock()
-
-		if parent != nil {
-			parent.mu.Lock()
-		}
-		fs.mu.Lock()
-		if fs.inodes[op.Inode] != inode || inode.Parent != parent {
-			fs.mu.Unlock()
-			if parent != nil {
-				parent.mu.Unlock()
-			}
-			continue
-		}
-		stale := inode.DeRef(op.N)
-		if stale && parent != nil {
-			parent.removeChildUnlocked(inode)
-			inode.Parent = nil
-		}
-		fs.mu.Unlock()
-		if parent != nil {
-			parent.mu.Unlock()
-		}
-		if stale {
-			fs.removeInodeFromMap(inode)
-		}
-		return nil
-	}
-}
-
-func (fs *Goofys) OpenDir(
-	ctx context.Context,
-	op *fuseops.OpenDirOp) (err error) {
-	fs.mu.Lock()
-
-	handleID := fs.nextHandleID
-	fs.nextHandleID++
-
-	in := fs.getInodeOrDie(op.Inode)
-	in.lastUsed = time.Now()
-	fs.mu.Unlock()
-
-	// XXX/is this a dir?
-	dh := in.OpenDir()
-
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	fs.dirHandles[handleID] = dh
-	op.Handle = handleID
-
-	return
-}
-
-func makeDirEntry(en *DirHandleEntry) fuseutil.Dirent {
-	return fuseutil.Dirent{
-		Name:   en.Name,
-		Type:   en.Type,
-		Inode:  en.Inode,
-		Offset: en.Offset,
-	}
-}
-
-func (fs *Goofys) ReadDir(
-	ctx context.Context,
-	op *fuseops.ReadDirOp) (err error) {
-
-	// Find the handle.
-	fs.mu.RLock()
-	dh := fs.dirHandles[op.Handle]
-	fs.mu.RUnlock()
-
-	if dh == nil {
-		panic(fmt.Sprintf("can't find dh=%v", op.Handle))
-	}
-
-	inode := dh.inode
-	inode.logFuse("ReadDir", op.Offset)
-
-	dh.mu.Lock()
-	defer dh.mu.Unlock()
-
-	for i := op.Offset; ; i++ {
-		e, err := dh.ReadDir(i)
-		if err != nil {
-			return err
-		}
-		if e == nil {
-			break
-		}
-
-		if e.Inode == 0 {
-			panic(fmt.Sprintf("unset inode %v", e.Name))
-		}
-
-		n := fuseutil.WriteDirent(op.Dst[op.BytesRead:], makeDirEntry(e))
-		if n == 0 {
-			break
-		}
-
-		dh.inode.logFuse("<-- ReadDir", e.Name, e.Offset)
-
-		op.BytesRead += n
-	}
-
-	return
-}
-
-func (fs *Goofys) ReadDirPlus(ctx context.Context, op *fuseops.ReadDirPlusOp) error {
-	fs.mu.RLock()
-	dh := fs.dirHandles[op.Handle]
-	fs.mu.RUnlock()
-	if dh == nil {
-		return syscall.EBADF
-	}
-	dh.mu.Lock()
-	defer dh.mu.Unlock()
-	for offset := op.Offset; ; offset++ {
-		entry, err := dh.ReadDir(offset)
-		if err != nil || entry == nil {
-			if op.BytesRead != 0 {
-				return nil
-			}
-			return err
-		}
-		plus := fuseutil.DirentPlus{Dirent: makeDirEntry(entry)}
-		// Check space before Lookup: each returned entry acquires a kernel
-		// reference, so entries that do not fit must not acquire one.
-		n := fuseutil.WriteDirentPlus(op.Dst[op.BytesRead:], plus)
-		if n == 0 {
-			return nil
-		}
-		// The kernel does not acquire lookup references for . and .. .
-		if entry.Name != "." && entry.Name != ".." {
-			lookup := fuseops.LookUpInodeOp{Parent: dh.inode.ID, Name: entry.Name}
-			if err := fs.LookUpInode(ctx, &lookup); err != nil {
-				// Preserve references for entries already returned. A later
-				// request will retry the entry that failed.
-				if op.BytesRead != 0 {
-					return nil
-				}
-				if err == fuse.ENOENT {
-					// Lookup may remove a stale cached child. Retry this
-					// offset if the following child shifted into its place.
-					dh.inode.mu.Lock()
-					children := dh.inode.dir.Children
-					if uint64(offset) < uint64(len(children)) && children[offset].ID != entry.Inode {
-						offset--
-					}
-					dh.inode.mu.Unlock()
-					continue
-				}
-				return err
-			}
-			plus.Entry = lookup.Entry
-			plus.Dirent.Inode = lookup.Entry.Child
-			n = fuseutil.WriteDirentPlus(op.Dst[op.BytesRead:], plus)
-		}
-		op.BytesRead += n
-	}
-}
-
-func (fs *Goofys) ReleaseDirHandle(
-	ctx context.Context,
-	op *fuseops.ReleaseDirHandleOp) (err error) {
-
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	dh := fs.dirHandles[op.Handle]
-	dh.inode.lastUsed = time.Now()
-	dh.CloseDir()
-
-	fuseLog.Debugln("ReleaseDirHandle", *dh.inode.FullName())
-
-	delete(fs.dirHandles, op.Handle)
-
-	return
-}
-
-func (fs *Goofys) OpenFile(
-	ctx context.Context,
-	op *fuseops.OpenFileOp) (err error) {
-	fs.mu.RLock()
-	in := fs.getInodeOrDie(op.Inode)
-	fs.mu.RUnlock()
-
-	fh, err := in.OpenFile(op.OpContext)
-	if err != nil {
-		return
-	}
-
-	fs.mu.Lock()
-
-	handleID := fs.nextHandleID
-	fs.nextHandleID++
-
-	fs.fileHandles[handleID] = fh
-	in.lastUsed = time.Now()
-	fs.mu.Unlock()
-
-	op.Handle = handleID
-
-	in.mu.Lock()
-	defer in.mu.Unlock()
-
-	// this flag appears to tell the kernel if this open should
-	// use the page cache or not. "use" here means:
-	//
-	// read will read from cache
-	// write will populate cache
-	//
-	// because we have one flag to control both behaviors, if an
-	// object is updated out-of-band and we need to invalidate
-	// cache, and we write to this object locally, subsequent read
-	// will not read from cache
-	//
-	// see tests TestReadNewFileWithExternalChangesFuse and
-	// TestReadMyOwnWrite*Fuse
-	op.KeepPageCache = !in.invalidateCache
-	fh.keepPageCache = op.KeepPageCache
-	in.invalidateCache = false
-
-	return
-}
-
-func (fs *Goofys) ReadFile(
-	ctx context.Context,
-	op *fuseops.ReadFileOp) (err error) {
-
-	fs.mu.RLock()
-	fh := fs.fileHandles[op.Handle]
-	fs.mu.RUnlock()
-
-	op.BytesRead, err = fh.ReadFile(op.Offset, op.Dst)
-
-	return
-}
-
-func (fs *Goofys) SyncFile(
-	ctx context.Context,
-	op *fuseops.SyncFileOp) (err error) {
-
-	// intentionally ignored, so that write()/sync()/write() works
-	// see https://github.com/voyvodov/goofys/issues/154
-	return
-}
-
-func (fs *Goofys) FlushFile(
-	ctx context.Context,
-	op *fuseops.FlushFileOp) (err error) {
-
-	fs.mu.RLock()
-	fh := fs.fileHandles[op.Handle]
-	fs.mu.RUnlock()
-
-	// If the file handle has a tgid, then flush the file only if the
-	// incoming request's tgid matches the tgid in the file handle.
-	// This check helps us with scenarios like https://github.com/voyvodov/goofys/issues/273
-	// Also see goofys_test.go:TestClientForkExec.
-	if fh.Tgid != nil {
-		tgid, err := GetTgid(op.OpContext.Pid)
-		if err != nil {
-			fh.inode.logFuse("<-- FlushFile",
-				fmt.Sprintf("Failed to retrieve tgid from op.Metadata.Pid. FlushFileOp:%#v, err:%v",
-					op, err))
-			return fuse.EIO
-		}
-		if *fh.Tgid != *tgid {
-			fh.inode.logFuse("<-- FlushFile",
-				"Operation ignored",
-				fmt.Sprintf("fh.Pid:%v != tgid:%v, op:%#v", *fh.Tgid, *tgid, op))
-			return nil
-		}
-	}
-
-	err = fh.FlushFile()
-	if err != nil {
-		// if we returned success from creat() earlier
-		// linux may think this file exists even when it doesn't,
-		// until TypeCacheTTL is over
-		// TODO: figure out a way to make the kernel forget this inode
-		// see TestWriteAnonymousFuse
-		fs.mu.RLock()
-		inode := fs.getInodeOrDie(op.Inode)
-		fs.mu.RUnlock()
-
-		if inode.KnownSize == nil {
-			inode.AttrTime = time.Time{}
-		}
-
-	}
-	fh.inode.logFuse("<-- FlushFile", err, op.Handle, op.Inode)
-	return
-}
-
-func (fs *Goofys) ReleaseFileHandle(
-	ctx context.Context,
-	op *fuseops.ReleaseFileHandleOp) (err error) {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	fh := fs.fileHandles[op.Handle]
-	fh.Release()
-
-	fuseLog.Debugln("ReleaseFileHandle", *fh.inode.FullName(), op.Handle, fh.inode.ID)
-
-	delete(fs.fileHandles, op.Handle)
-
-	// try to compact heap
-	//fs.bufferPool.MaybeGC()
-	return
-}
-
-func (fs *Goofys) CreateFile(
-	ctx context.Context,
-	op *fuseops.CreateFileOp) (err error) {
-
-	fs.mu.RLock()
-	parent := fs.getInodeOrDie(op.Parent)
-	fs.mu.RUnlock()
-
-	inode, fh := parent.Create(op.Name, op.OpContext)
-
-	parent.mu.Lock()
-
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	fs.insertInode(parent, inode)
-
-	parent.mu.Unlock()
-
-	op.Entry.Child = inode.ID
-	op.Entry.Attributes = inode.InflateAttributes()
-	op.Entry.AttributesExpiration = time.Now().Add(fs.flags.StatCacheTTL)
-	op.Entry.EntryExpiration = time.Now().Add(fs.flags.TypeCacheTTL)
-
-	// Allocate a handle.
-	handleID := fs.nextHandleID
-	fs.nextHandleID++
-
-	fs.fileHandles[handleID] = fh
-
-	op.Handle = handleID
-
-	inode.logFuse("<-- CreateFile")
-
-	return
-}
-
-func (fs *Goofys) MkDir(
-	ctx context.Context,
-	op *fuseops.MkDirOp) (err error) {
-
-	fs.mu.RLock()
-	parent := fs.getInodeOrDie(op.Parent)
-	fs.mu.RUnlock()
-
-	// ignore op.Mode for now
-	inode, err := parent.MkDir(op.Name)
-	if err != nil {
-		return err
-	}
-
-	parent.mu.Lock()
-
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	fs.insertInode(parent, inode)
-
-	parent.mu.Unlock()
-
-	op.Entry.Child = inode.ID
-	op.Entry.Attributes = inode.InflateAttributes()
-	op.Entry.AttributesExpiration = time.Now().Add(fs.flags.StatCacheTTL)
-	op.Entry.EntryExpiration = time.Now().Add(fs.flags.TypeCacheTTL)
-
-	return
-}
-
-func (fs *Goofys) RmDir(
-	ctx context.Context,
-	op *fuseops.RmDirOp) (err error) {
-
-	fs.mu.RLock()
-	parent := fs.getInodeOrDie(op.Parent)
-	fs.mu.RUnlock()
-
-	err = parent.RmDir(op.Name)
-	parent.logFuse("<-- RmDir", op.Name, err)
-	return
-}
-
-func (fs *Goofys) SetInodeAttributes(
-	ctx context.Context,
-	op *fuseops.SetInodeAttributesOp) (err error) {
-
-	fs.mu.RLock()
-	inode := fs.getInodeOrDie(op.Inode)
-	fs.mu.RUnlock()
-
-	attr, err := inode.GetAttributes()
-	if err == nil {
-		op.Attributes = *attr
-		op.AttributesExpiration = time.Now().Add(fs.flags.StatCacheTTL)
-	}
-	return
-}
-
-func (fs *Goofys) WriteFile(
-	ctx context.Context,
-	op *fuseops.WriteFileOp) (err error) {
-
-	fs.mu.RLock()
-
-	fh, ok := fs.fileHandles[op.Handle]
-	if !ok {
-		panic(fmt.Sprintf("WriteFile: can't find handle %v", op.Handle))
-	}
-	fs.mu.RUnlock()
-
-	err = fh.WriteFile(op.Offset, op.Data)
-
-	return
-}
-
-func (fs *Goofys) Unlink(
-	ctx context.Context,
-	op *fuseops.UnlinkOp) (err error) {
-
-	fs.mu.RLock()
-	parent := fs.getInodeOrDie(op.Parent)
-	fs.mu.RUnlock()
-
-	err = parent.Unlink(op.Name)
-	return
-}
-
-// rename("from", "to") causes the kernel to send lookup of "from" and
-// "to" prior to sending rename to us
-func (fs *Goofys) Rename(
-	ctx context.Context,
-	op *fuseops.RenameOp) (err error) {
-
-	fs.mu.RLock()
-	parent := fs.getInodeOrDie(op.OldParent)
-	newParent := fs.getInodeOrDie(op.NewParent)
-	fs.mu.RUnlock()
-
-	// XXX don't hold the lock the entire time
-	if op.OldParent == op.NewParent {
-		parent.mu.Lock()
-		defer parent.mu.Unlock()
-	} else {
-		// lock ordering to prevent deadlock
-		if op.OldParent < op.NewParent {
-			parent.mu.Lock()
-			newParent.mu.Lock()
-		} else {
-			newParent.mu.Lock()
-			parent.mu.Lock()
-		}
-		defer parent.mu.Unlock()
-		defer newParent.mu.Unlock()
-	}
-
-	err = parent.Rename(op.OldName, newParent, op.NewName)
-	if err != nil {
-		if err == fuse.ENOENT {
-			// if the source doesn't exist, it could be
-			// because this is a new file and we haven't
-			// flushed it yet, pretend that's ok because
-			// when we flush we will handle the rename
-			inode := parent.findChildUnlocked(op.OldName)
-			if inode != nil && atomic.LoadInt32(&inode.fileHandles) != 0 {
-				err = nil
-			}
-		}
-	}
-	if err == nil {
-		inode := parent.findChildUnlocked(op.OldName)
-		if inode != nil {
-			inode.mu.Lock()
-			defer inode.mu.Unlock()
-
-			parent.removeChildUnlocked(inode)
-
-			newNode := newParent.findChildUnlocked(op.NewName)
-			if newNode != nil {
-				fs.mu.Lock()
-				newParent.removeChildUnlocked(newNode)
-				newNode.Parent = nil
-
-				unreferenced := newNode.refcnt == 0
-				fs.mu.Unlock()
-
-				if unreferenced {
-					fs.removeInodeFromMap(newNode)
-				}
-			}
-
-			inode.Name = &op.NewName
-			fs.mu.Lock()
-			inode.Parent = newParent
-			inode.lastUsed = time.Now()
-			newParent.insertChildUnlocked(inode)
-			fs.mu.Unlock()
-		}
-	}
-	return
 }

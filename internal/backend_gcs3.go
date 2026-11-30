@@ -26,7 +26,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/s3"
 
-	"github.com/jacobsa/fuse"
+	"syscall"
 )
 
 // GCS3 variant of S3
@@ -67,7 +67,7 @@ func (s *GCS3) DeleteBlobs(param *DeleteBlobsInput) (*DeleteBlobsOutput, error) 
 			_, err := s.DeleteBlob(&DeleteBlobInput{
 				Key: key,
 			})
-			if err != nil && err != fuse.ENOENT {
+			if err != nil && err != syscall.ENOENT {
 				overallErr = err
 			}
 			wg.Done()
@@ -192,7 +192,7 @@ func (s *GCS3) MultipartBlobAdd(param *MultipartBlobAddInput) (*MultipartBlobAdd
 	if commitData.Prev != nil {
 		if commitData.Prev.Size == 0 || commitData.Prev.Size%(256*1024) != 0 {
 			s3Log.Errorf("size of each block must be multiple of 256KB: %v", param.Size)
-			return nil, fuse.EINVAL
+			return nil, syscall.EINVAL
 		}
 
 		_, err := s.uploadPart(commitData.Prev, commitData.Size, false)

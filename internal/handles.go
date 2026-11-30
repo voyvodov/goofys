@@ -15,9 +15,7 @@
 package internal
 
 import (
-	"fmt"
 	"net/url"
-	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -27,8 +25,8 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws"
 
-	"github.com/jacobsa/fuse"
-	"github.com/jacobsa/fuse/fuseops"
+	gofs "github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 
 	"github.com/sirupsen/logrus"
@@ -44,28 +42,21 @@ func (i InodeAttributes) Equal(other InodeAttributes) bool {
 }
 
 type Inode struct {
-	ID         fuseops.InodeID
-	Name       *string
-	fs         *Goofys
-	Attributes InodeAttributes
-	KnownSize  *uint64
-	// It is generally safe to read `AttrTime` without locking because if some other
-	// operation is modifying `AttrTime`, in most cases the reader is okay with working with
-	// stale data. But Time is a struct and modifying it is not atomic. However
-	// in practice (until the year 2157) we should be okay because
-	// - Almost all uses of AttrTime will be about comparisions (AttrTime < x, AttrTime > x)
-	// - Time object will have Time::monotonic bit set (until the year 2157) => the time
-	//   comparision just compares Time::ext field
-	// Ref: https://github.com/golang/go/blob/e42ae65a8507/src/time/time.go#L12:L56
+	gofs.Inode
+	storage     StorageBackend
+	key         string
+	initialized bool
+	deleted     bool
+	Name        *string
+	fs          *Goofys
+	Attributes  InodeAttributes
+	KnownSize   *uint64
+	// Attribute freshness is protected by mu.
 	AttrTime time.Time
 
-	mu sync.Mutex // everything below is protected by mu
-
-	// We are not very consistent about enforcing locks for `Parent` because, the
-	// parent field very very rarely changes and it is generally fine to operate on
-	// stale parent information. Writes also require fs.mu so eviction can
-	// safely snapshot and revalidate Parent under the global lock.
-	Parent *Inode
+	mu        sync.Mutex // storage metadata
+	lookupMu  sync.Mutex
+	listingMu sync.Mutex
 
 	dir *DirInodeData
 
@@ -83,11 +74,6 @@ type Inode struct {
 	// file is changed. This is set when LookUp notices something
 	// about this file is changed
 	invalidateCache bool
-
-	// the refcnt is an exception, it's protected by the global lock
-	// Goofys.mu
-	refcnt   uint64
-	lastUsed time.Time // guarded by fs.mu; independent of attribute freshness
 }
 
 func NewInode(fs *Goofys, parent *Inode, name *string) (inode *Inode) {
@@ -99,33 +85,35 @@ func NewInode(fs *Goofys, parent *Inode, name *string) (inode *Inode) {
 		Name:       name,
 		fs:         fs,
 		AttrTime:   time.Now(),
-		Parent:     parent,
 		s3Metadata: make(map[string][]byte),
-		refcnt:     1,
-		lastUsed:   time.Now(),
 	}
 
+	if parent != nil {
+		inode.storage, inode.key = parent.cloud()
+		inode.key = appendChildName(inode.key, *name)
+	}
 	return
 }
 
 func deepCopyBlobItemOputput(item *BlobItemOutput) BlobItemOutput {
-
-	key := NilStr(item.Key)
-	etag := NilStr(item.ETag)
-	sc := NilStr(item.StorageClass)
-
-	var lastmodified time.Time
+	result := BlobItemOutput{Size: item.Size}
+	if item.Key != nil {
+		value := *item.Key
+		result.Key = &value
+	}
+	if item.ETag != nil {
+		value := *item.ETag
+		result.ETag = &value
+	}
+	if item.StorageClass != nil {
+		value := *item.StorageClass
+		result.StorageClass = &value
+	}
 	if item.LastModified != nil {
-		lastmodified = *item.LastModified
+		value := *item.LastModified
+		result.LastModified = &value
 	}
-
-	return BlobItemOutput{
-		Key:          &key,
-		ETag:         &etag,
-		LastModified: &lastmodified,
-		Size:         item.Size,
-		StorageClass: &sc,
-	}
+	return result
 }
 
 func (in *Inode) SetFromBlobItem(item *BlobItemOutput) {
@@ -164,104 +152,86 @@ func (in *Inode) SetFromBlobItem(item *BlobItemOutput) {
 	}
 }
 
-// LOCKS_REQUIRED(inode.mu)
+// cloud resolves the storage location through go-fuse's current tree. The
+// fallback location lets freshly discovered nodes fetch metadata before linking.
 func (in *Inode) cloud() (cloud StorageBackend, path string) {
-	var prefix string
-	var dir *Inode
-
-	if in.dir == nil {
-		path = *in.Name
-		dir = in.Parent
-	} else {
-		dir = in
+	if !in.initialized {
+		return in.storage, in.key
 	}
-
-	for p := dir; p != nil; p = p.Parent {
-		if p.dir.cloud != nil {
-			cloud = p.dir.cloud
-			// the error backend produces a mount.err file
-			// at the root and is not aware of prefix
+	var parts []string
+	for n := in; n != nil; n = n.parentNode() {
+		if n.dir != nil && n.dir.cloud != nil {
+			cloud = n.dir.cloud
 			_, isErr := cloud.(StorageBackendInitError)
-			if !isErr {
-				// we call init here instead of
-				// relying on the wrapper to call init
-				// because we want to return the right
-				// prefix
-				if c, ok := cloud.(*StorageBackendInitWrapper); ok {
-					err := c.Init("")
-					isErr = err != nil
-				}
+			if wrapper, ok := cloud.(*StorageBackendInitWrapper); ok {
+				isErr = wrapper.Init("") != nil
 			}
-
 			if !isErr {
-				prefix = p.dir.mountPrefix
+				path = strings.TrimSuffix(n.dir.mountPrefix, "/")
 			}
+			for i := len(parts) - 1; i >= 0; i-- {
+				path = appendChildName(path, parts[i])
+			}
+			return
+		}
+		name, parent := n.Inode.Parent()
+		if parent == nil {
 			break
 		}
-
-		if path == "" {
-			path = *p.Name
-		} else if p.Parent != nil {
-			// don't prepend if I am already the root node
-			path = *p.Name + "/" + path
-		}
+		parts = append(parts, name)
 	}
+	return in.storage, in.key
+}
 
-	if path == "" {
-		path = strings.TrimRight(prefix, "/")
-	} else {
-		path = prefix + path
+func (in *Inode) parentNode() *Inode {
+	if !in.initialized {
+		return nil
 	}
-	return
+	_, parent := in.Inode.Parent()
+	if parent == nil {
+		return nil
+	}
+	return parent.Operations().(*Inode)
 }
 
 func (in *Inode) FullName() *string {
-	if in.Parent == nil {
+	if !in.initialized {
 		return in.Name
-	} else {
-		s := in.Parent.getChildName(*in.Name)
-		return &s
 	}
+	name := in.Inode.Path(&in.fs.root.Inode)
+	return &name
 }
 
 func (in *Inode) touch() {
 	in.Attributes.Mtime = time.Now()
 }
 
-func (in *Inode) InflateAttributes() (attr fuseops.InodeAttributes) {
+func (in *Inode) InflateAttributes() (attr fuse.Attr) {
 	mtime := in.Attributes.Mtime
 	if mtime.IsZero() {
 		mtime = in.fs.rootAttrs.Mtime
 	}
-
-	attr = fuseops.InodeAttributes{
-		Size:   in.Attributes.Size,
-		Atime:  mtime,
-		Mtime:  mtime,
-		Ctime:  mtime,
-		Crtime: mtime,
-		Uid:    in.fs.flags.UID,
-		Gid:    in.fs.flags.GID,
-	}
-
+	attr = fuse.Attr{Ino: in.StableAttr().Ino, Size: in.Attributes.Size,
+		Owner: fuse.Owner{Uid: in.fs.flags.UID, Gid: in.fs.flags.GID}}
+	attr.SetTimes(&mtime, &mtime, &mtime)
 	if in.dir != nil {
 		attr.Nlink = 2
-		attr.Mode = in.fs.flags.DirMode | os.ModeDir
+		attr.Mode = uint32(in.fs.flags.DirMode.Perm()) | syscall.S_IFDIR
 	} else {
 		attr.Nlink = 1
-		attr.Mode = in.fs.flags.FileMode
+		attr.Mode = uint32(in.fs.flags.FileMode.Perm()) | syscall.S_IFREG
 	}
 	return
 }
 
 func (in *Inode) logFuse(op string, args ...interface{}) {
 	if fuseLog.Level >= logrus.DebugLevel {
-		fuseLog.Debugln(op, in.ID, *in.FullName(), args)
+		fuseLog.Debugln(op, in.StableAttr().Ino, *in.FullName(), args)
 	}
 }
 
 func (in *Inode) errFuse(op string, args ...interface{}) {
-	fuseLog.Errorln(op, in.ID, *in.FullName(), args)
+	fuseLog.Errorln(op, in.StableAttr().Ino, *in.FullName(), args)
 }
 
 func (in *Inode) ToDir() {
@@ -273,41 +243,6 @@ func (in *Inode) ToDir() {
 		in.dir = &DirInodeData{}
 		in.KnownSize = &in.fs.rootAttrs.Size
 	}
-}
-
-// Ref returns a resurrect bool
-// LOCKS_REQUIRED(fs.mu)
-// XXX why did I put lock required? This used to return a resurrect bool
-// which no long does anything, need to look into that to see if
-// that was legacy
-func (in *Inode) Ref() {
-	in.logFuse("Ref", in.refcnt)
-
-	in.refcnt++
-	in.lastUsed = time.Now()
-}
-
-func (in *Inode) DeRef(n uint64) (stale bool) {
-	in.logFuse("DeRef", n, in.refcnt)
-
-	if in.refcnt < n {
-		panic(fmt.Sprintf("deref %v from %v", n, in.refcnt))
-	}
-
-	in.refcnt -= n
-
-	stale = (in.refcnt == 0)
-	return
-}
-
-func (in *Inode) GetAttributes() (*fuseops.InodeAttributes, error) {
-	// XXX refresh attributes
-	in.logFuse("GetAttributes")
-	if in.Invalid {
-		return nil, fuse.ENOENT
-	}
-	attr := in.InflateAttributes()
-	return &attr, nil
 }
 
 func (in *Inode) isDir() bool {
@@ -338,10 +273,19 @@ func (in *Inode) fillXattrFromHead(resp *HeadBlobOutput) {
 }
 
 // LOCKS_REQUIRED(inode.mu)
+func (in *Inode) metadataLocation() (cloud StorageBackend, key string) {
+	cloud, key = in.cloud()
+	if in.isDir() && key != "" && !cloud.Capabilities().DirBlob {
+		key += "/"
+	}
+	return
+}
+
+// LOCKS_REQUIRED(inode.mu)
 func (in *Inode) fillXattr() (err error) {
 	if !in.ImplicitDir && in.userMetadata == nil {
 
-		cloud, key := in.cloud()
+		cloud, key := in.metadataLocation()
 		// A bucket root is a namespace, not an object with an empty key.
 		// Directory-aware backends may support metadata on their root.
 		if in.isDir() && key == "" && !cloud.Capabilities().DirBlob {
@@ -352,7 +296,7 @@ func (in *Inode) fillXattr() (err error) {
 		resp, err := cloud.HeadBlob(params)
 		if err != nil {
 			err = mapAwsError(err)
-			if err == fuse.ENOENT {
+			if err == syscall.ENOENT {
 				err = nil
 				if in.isDir() {
 					in.ImplicitDir = true
@@ -415,7 +359,7 @@ func convertMetadata(meta map[string][]byte) (metadata map[string]*string) {
 
 // LOCKS_REQUIRED(inode.mu)
 func (in *Inode) updateXattr() (err error) {
-	cloud, key := in.cloud()
+	cloud, key := in.metadataLocation()
 	_, err = cloud.CopyBlob(&CopyBlobInput{
 		Source:      key,
 		Destination: key,
@@ -523,7 +467,7 @@ func (in *Inode) ListXattr() ([]string, error) {
 	return xattrs, nil
 }
 
-func (in *Inode) OpenFile(metadata fuseops.OpContext) (fh *FileHandle, err error) {
+func (in *Inode) OpenFile(metadata fuse.Caller) (fh *FileHandle, err error) {
 	in.logFuse("OpenFile")
 
 	in.mu.Lock()

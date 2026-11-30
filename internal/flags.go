@@ -256,26 +256,14 @@ func NewApp() (app *cli.App) {
 			},
 
 			cli.DurationFlag{
-				Name:  "stat-cache-ttl",
+				Name:  "attr-cache-ttl",
 				Value: time.Minute,
-				Usage: "How long to cache StatObject results and inode attributes.",
-			},
-
-			cli.DurationFlag{
-				Name:  "type-cache-ttl",
-				Value: time.Minute,
-				Usage: "How long to cache name -> file/dir mappings in directory " +
-					"inodes.",
+				Usage: "How long to cache attributes and directory entries.",
 			},
 			cli.DurationFlag{
 				Name:  "http-timeout",
 				Value: 30 * time.Second,
 				Usage: "Set the timeout on HTTP requests to S3",
-			},
-			cli.DurationFlag{
-				Name:  "inode-cache-ttl",
-				Value: 30 * time.Minute,
-				Usage: "Evict unreferenced cached inodes after this idle time (0 disables eviction)",
 			},
 
 			/////////////////////////
@@ -322,7 +310,7 @@ func NewApp() (app *cli.App) {
 
 	for _, f := range []string{"async-dio", "async-reads", "readdirplus", "cheap", "block-read-cache",
 		"block-read-cache-size", "block-read-cache-mem-ratio", "no-implicit-dir",
-		"stat-cache-ttl", "type-cache-ttl", "inode-cache-ttl", "http-timeout"} {
+		"attr-cache-ttl", "http-timeout"} {
 		flagCategories[f] = "tuning"
 	}
 
@@ -382,9 +370,7 @@ func PopulateFlags(c *cli.Context) (ret *FlagStorage) {
 		BlockReadCacheSize:     c.Uint64("block-read-cache-size"),
 		BlockReadCacheMemRatio: c.Float64("block-read-cache-mem-ratio"),
 		ExplicitDir:            c.Bool("no-implicit-dir"),
-		StatCacheTTL:           c.Duration("stat-cache-ttl"),
-		TypeCacheTTL:           c.Duration("type-cache-ttl"),
-		InodeCacheTTL:          c.Duration("inode-cache-ttl"),
+		AttrCacheTTL:           c.Duration("attr-cache-ttl"),
 		HTTPTimeout:            c.Duration("http-timeout"),
 
 		// Common Backend Config

@@ -22,8 +22,8 @@ import (
 	"runtime/debug"
 	"sync"
 
-	"github.com/jacobsa/fuse"
 	"github.com/shirou/gopsutil/v3/mem"
+	"syscall"
 )
 
 type BufferPool struct {
@@ -242,9 +242,9 @@ func (mb *MBuf) Seek(offset int64, whence int) (int64, error) {
 	}
 
 	log.Errorf("Seek %d %d", offset, whence)
-	panic(fuse.EINVAL)
+	panic(syscall.EINVAL)
 
-	return 0, fuse.EINVAL
+	return 0, syscall.EINVAL
 }
 
 func (mb *MBuf) Read(p []byte) (n int, err error) {

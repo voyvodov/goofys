@@ -6,55 +6,39 @@ import (
 	"errors"
 	"io"
 	"testing"
-	"time"
-
-	"github.com/jacobsa/fuse/fuseops"
 )
 
-func TestDumpStateIncludesSummaryAndHandles(t *testing.T) {
-	fs := newTestFS()
-	fs.flags.InodeCacheTTL = 30 * time.Minute
+func TestDumpStateIncludesSummary(t *testing.T) {
+	fs, _ := backendFS("file")
 	fs.bucket = "test-bucket"
-	root := fs.inodes[fuseops.RootInodeID]
-	dir := insertTestInode(fs, root, "dir", true, 0)
-	file := insertTestInode(fs, dir, "file", false, 2)
-	file.lastUsed = time.Now().Add(-time.Hour)
-	file.fileHandles = 1
-	fs.fileHandles = map[fuseops.HandleID]*FileHandle{7: {inode: file}}
-	fs.dirHandles = map[fuseops.HandleID]*DirHandle{8: {inode: dir}}
-	dir.mu.Lock()
-	defer dir.mu.Unlock()
-	var buffer bytes.Buffer
-	if err := fs.DumpState(&buffer); err != nil {
+	if _, err := testLookup(fs.root, "file"); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := fs.DumpState(&buf); err != nil {
 		t.Fatal(err)
 	}
 	var state filesystemState
-	if err := json.Unmarshal(buffer.Bytes(), &state); err != nil {
+	if err := json.Unmarshal(buf.Bytes(), &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.Bucket != fs.bucket || state.InodeTTL != "30m0s" || state.InodeCount != len(fs.inodes) {
-		t.Fatalf("incorrect state summary: %+v", state)
-	}
-	if state.FileHandles[7] != file.ID || state.DirHandles[8] != dir.ID {
-		t.Fatal("missing open handles")
+	if state.Bucket != fs.bucket || state.InodeCount != 2 {
+		t.Fatalf("incorrect state: %+v", state)
 	}
 }
 
-type stateDumpWriter struct {
-	fs *Goofys
-}
+type stateDumpWriter struct{ fs *Goofys }
 
 func (w stateDumpWriter) Write([]byte) (int, error) {
-	if !w.fs.mu.TryLock() {
-		return 0, errors.New("filesystem locked during state dump write")
+	if !w.fs.namespaceMu.TryLock() {
+		return 0, errors.New("filesystem locked during dump")
 	}
-	w.fs.mu.Unlock()
+	w.fs.namespaceMu.Unlock()
 	return 0, io.ErrClosedPipe
 }
-
 func TestDumpStateReleasesLocksAndReturnsWriteErrors(t *testing.T) {
 	fs := newTestFS()
 	if err := fs.DumpState(stateDumpWriter{fs}); !errors.Is(err, io.ErrClosedPipe) {
-		t.Fatalf("DumpState() error = %v; want ErrClosedPipe", err)
+		t.Fatal(err)
 	}
 }

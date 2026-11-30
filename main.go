@@ -32,7 +32,7 @@ import (
 
 	"context"
 
-	"github.com/jacobsa/fuse"
+	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/kardianos/osext"
 	"github.com/urfave/cli"
 
@@ -50,12 +50,12 @@ func registerSIGINTHandler(fs *Goofys, flags *FlagStorage) {
 	go func() {
 		for {
 			s := <-signalChan
-			if s == syscall.SIGHUP {
+			if s == syscall.SIGUSR1 {
 				dumpState(fs)
 				continue
 			}
-			if s == syscall.SIGUSR1 {
-				log.Infof("Received %v", s)
+			if s == syscall.SIGHUP {
+				log.Infof("Received %v. Will force eviction", s)
 				fs.SigUsr1()
 				continue
 			}
@@ -127,11 +127,11 @@ func kill(pid int, s os.Signal) (err error) {
 }
 
 // Mount the file system based on the supplied arguments, returning a
-// fuse.MountedFileSystem that can be joined to wait for unmounting.
+// fuse.Server whose Wait method waits for unmounting.
 func mount(
 	ctx context.Context,
 	bucketName string,
-	flags *FlagStorage) (fs *Goofys, mfs *fuse.MountedFileSystem, err error) {
+	flags *FlagStorage) (fs *Goofys, mfs *fuse.Server, err error) {
 
 	return goofys.Mount(ctx, bucketName, flags)
 }
@@ -209,7 +209,7 @@ func main() {
 				if waitedForSignal == syscall.SIGUSR1 {
 					return
 				} else {
-					return fuse.EINVAL
+					return syscall.EINVAL
 				}
 			} else {
 				// kill our own waiting goroutine
@@ -226,10 +226,14 @@ func main() {
 		}
 
 		// Mount the file system.
-		var mfs *fuse.MountedFileSystem
+		var mfs *fuse.Server
 		var fs *Goofys
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
 		fs, mfs, err = mount(
-			context.Background(),
+			ctx,
 			bucketName,
 			flags)
 
@@ -256,12 +260,7 @@ func main() {
 			registerSIGINTHandler(fs, flags)
 
 			// Wait for the file system to be unmounted.
-			err = mfs.Join(context.Background())
-			if err != nil {
-				err = fmt.Errorf("MountedFileSystem.Join: %v", err)
-				return
-			}
-
+			mfs.Wait()
 			log.Println("Successfully exiting.")
 		}
 		return

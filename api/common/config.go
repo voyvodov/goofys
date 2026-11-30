@@ -55,9 +55,7 @@ type FlagStorage struct {
 	BlockReadCache         bool
 	BlockReadCacheSize     uint64
 	BlockReadCacheMemRatio float64
-	StatCacheTTL           time.Duration
-	TypeCacheTTL           time.Duration
-	InodeCacheTTL          time.Duration
+	AttrCacheTTL           time.Duration
 	HTTPTimeout            time.Duration
 
 	// Mount propagation

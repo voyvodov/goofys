@@ -19,6 +19,6 @@ func main() {
 	if err != nil {
 		panic(fmt.Sprintf("Unable to mount %v: %v", config.MountPoint, err))
 	} else {
-		mp.Join(context.Background())
+		mp.Wait()
 	}
 }
