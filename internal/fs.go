@@ -214,8 +214,9 @@ func (in *Inode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*
 			child.entry(out)
 			return &child.Inode, 0
 		}
-		if !child.Attributes.Equal(discovered.Attributes) ||
-			(child.knownETag != nil && discovered.knownETag != nil && *child.knownETag != *discovered.knownETag) {
+		changed := !child.Attributes.Equal(discovered.Attributes) ||
+			(child.knownETag != nil && discovered.knownETag != nil && *child.knownETag != *discovered.knownETag)
+		if changed {
 			child.invalidateCache = true
 		}
 		if discovered.Attributes.Mtime.IsZero() {
@@ -223,7 +224,13 @@ func (in *Inode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*
 		}
 		child.Attributes, child.KnownSize = discovered.Attributes, discovered.KnownSize
 		child.knownETag = discovered.knownETag
-		child.userMetadata, child.s3Metadata = discovered.userMetadata, discovered.s3Metadata
+		// LIST responses omit user metadata. An unchanged object can retain
+		// metadata already fetched by HEAD, avoiding a new HEAD for every
+		// file when tools such as ls probe extended attributes again.
+		if discovered.userMetadata != nil || changed {
+			child.userMetadata = discovered.userMetadata
+		}
+		child.s3Metadata = discovered.s3Metadata
 		child.AttrTime = time.Now()
 		child.mu.Unlock()
 	}
@@ -599,7 +606,7 @@ func (in *Inode) listing() ([]listingEntry, error) {
 		for _, dir := range response.Prefixes {
 			name := strings.TrimSuffix(strings.TrimPrefix(*dir.Prefix, prefix), "/")
 			if name != "" {
-				entries[name] = listingEntry{name: name, directory: true, observed: started}
+				entries[name] = listingEntry{name: name, directory: true}
 			}
 		}
 		for _, obj := range response.Items {
@@ -615,7 +622,7 @@ func (in *Inode) listing() ([]listingEntry, error) {
 			if old, exists := entries[name]; exists && old.directory && !isDir {
 				continue
 			}
-			entries[name] = listingEntry{name: name, directory: isDir, item: deepCopyBlobItemOputput(&obj), observed: started}
+			entries[name] = listingEntry{name: name, directory: isDir, item: deepCopyBlobItemOputput(&obj)}
 		}
 		if !response.IsTruncated {
 			break
@@ -625,13 +632,21 @@ func (in *Inode) listing() ([]listingEntry, error) {
 		}
 		token = response.NextContinuationToken
 	}
+	// Cache freshness begins when the complete listing is available. Starting
+	// its TTL before fetching pages can expire it before the first lookup and
+	// turn a large directory listing into individual backend requests per file.
+	completed := time.Now()
+	for name, entry := range entries {
+		entry.observed = completed
+		entries[name] = entry
+	}
 	// Preserve local unflushed files and virtual backend mount points.
 	for name, embedded := range in.Children() {
 		child := embedded.Operations().(*Inode)
 		child.mu.Lock()
 		if !child.deleted && (atomic.LoadInt32(&child.fileHandles) > 0 || child.AttrTime.After(started)) {
 			mtime := child.Attributes.Mtime
-			entries[name] = listingEntry{name: name, directory: child.isDir(), observed: started,
+			entries[name] = listingEntry{name: name, directory: child.isDir(), observed: child.AttrTime,
 				item: BlobItemOutput{Size: child.Attributes.Size, LastModified: &mtime}}
 		}
 		child.mu.Unlock()
@@ -642,7 +657,7 @@ func (in *Inode) listing() ([]listingEntry, error) {
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].name < result[j].name })
 	in.mu.Lock()
-	in.dir.entries, in.dir.DirTime = result, started
+	in.dir.entries, in.dir.DirTime = result, completed
 	for _, entry := range result {
 		if entry.item.LastModified != nil && entry.item.LastModified.After(in.Attributes.Mtime) {
 			in.Attributes.Mtime = *entry.item.LastModified
