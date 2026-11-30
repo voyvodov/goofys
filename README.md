@@ -65,13 +65,13 @@ Got more questions? Check out [questions other people asked](https://github.com/
 
 ## Optional FUSE capabilities
 
-Use `--async-dio` to enable asynchronous direct I/O, `--async-reads` for
-asynchronous buffered reads, and `--readdirplus` to return inode attributes
-with directory entries. Each option is disabled by default and can be
-enabled independently:
+READDIRPLUS is enabled by default, returning inode attributes with directory
+entries. Use `--no-readdirplus` to disable it. Asynchronous direct I/O and
+buffered reads are disabled by default and can be enabled independently with
+`--async-dio` and `--async-reads`:
 
 ```sh
-goofys --async-dio --async-reads --readdirplus bucket /mountpoint
+goofys --async-dio --async-reads bucket /mountpoint
 ```
 
 # Filesystem caching and diagnostics
@@ -87,17 +87,32 @@ directory-entry caching, and go-fuse's `EntryTimeout` and `AttrTimeout`. The for
 Kernel-held nodes remain live until FORGET;
 this timeout is not a strict limit on process memory.
 
-Send `kill -HUP <pid>` to write a JSON state dump in the process's temporary
-directory (`TMPDIR`, or usually `/tmp`). The owner-only file includes a count of
-nodes in the library tree, goroutine count, and Go heap statistics. It does not
-maintain a second registry of inode references or handles for diagnostics.
-SIGHUP keeps the mount running. SIGUSR1 reports node counts and requests memory
-reclamation.
+`--inode-cache-limit` sets a soft target for the number of live inodes, including
+the root (default: `1000000`; `0` disables eviction). Every
+`--inode-eviction-interval` (default: `1m`), Goofys walks the library tree and
+calls the parent's `NotifyEntry` for the oldest idle entries above that target.
+For example: `--inode-cache-limit 1000000 --inode-eviction-interval 30s`.
+Entries must have been idle for at least one interval. Open files, open
+directories, mount anchors, and directories with live children are skipped.
+Recency reflects requests seen by Goofys; kernel cache hits are invisible.
+Notifications run without filesystem locks, and go-fuse releases nodes only
+when the kernel sends FORGET. Pinned entries and new activity can keep the count
+above the target. Successful notifications are rotated behind other candidates
+to prevent pinned entries from monopolizing successive passes. This limits
+inode retention on a best-effort basis, not bytes used by listing or data caches.
+
+Send `kill -HUP <pid>` to log `Current state: <json>` at INFO level. Each dump
+contains compact JSON on one log line and uses the normal logging destination.
+The dump includes a count of nodes in the library tree, goroutine count, and Go
+heap statistics. It does not maintain a second registry of inode references or
+handles for diagnostics. SIGHUP keeps the mount running. SIGUSR1 reports node
+counts and requests memory reclamation.
 
 The public `Mount` function returns a `*fuse.Server`; call `Wait()` to wait for
 unmounting. Canceling the supplied context requests an unmount. `NewGoofys`
-initializes the node filesystem; `MountServer` mounts and serves it. `Destroy`
-is retained for source compatibility and has no background worker to stop.
+initializes the node filesystem; `MountServer` mounts and serves it and starts
+periodic inode invalidation when enabled. Unmounting or calling `Destroy` stops
+that worker.
 
 # Benchmark
 

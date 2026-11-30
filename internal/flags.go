@@ -229,8 +229,8 @@ func NewApp() (app *cli.App) {
 				Usage: "Enable asynchronous FUSE buffered reads (default: off)",
 			},
 			cli.BoolFlag{
-				Name:  "readdirplus",
-				Usage: "Return inode attributes with FUSE directory entries (default: off)",
+				Name:  "no-readdirplus",
+				Usage: "Disable returning inode attributes with FUSE directory entries (READDIRPLUS is enabled by default)",
 			},
 			cli.BoolFlag{
 				Name:  "cheap",
@@ -259,6 +259,16 @@ func NewApp() (app *cli.App) {
 				Name:  "attr-cache-ttl",
 				Value: time.Minute,
 				Usage: "How long to cache attributes and directory entries.",
+			},
+			cli.Uint64Flag{
+				Name:  "inode-cache-limit",
+				Value: 0,
+				Usage: "Target maximum number of cached inodes (0 disables eviction).",
+			},
+			cli.DurationFlag{
+				Name:  "inode-eviction-interval",
+				Value: 5 * time.Minute,
+				Usage: "How often to invalidate the oldest idle inode entries above the cache limit.",
 			},
 			cli.DurationFlag{
 				Name:  "http-timeout",
@@ -308,9 +318,9 @@ func NewApp() (app *cli.App) {
 		flagCategories[f] = "aws"
 	}
 
-	for _, f := range []string{"async-dio", "async-reads", "readdirplus", "cheap", "block-read-cache",
+	for _, f := range []string{"async-dio", "async-reads", "no-readdirplus", "cheap", "block-read-cache",
 		"block-read-cache-size", "block-read-cache-mem-ratio", "no-implicit-dir",
-		"attr-cache-ttl", "http-timeout"} {
+		"attr-cache-ttl", "inode-cache-limit", "inode-eviction-interval", "http-timeout"} {
 		flagCategories[f] = "tuning"
 	}
 
@@ -364,13 +374,15 @@ func PopulateFlags(c *cli.Context) (ret *FlagStorage) {
 		// Tuning,
 		EnableAsyncDIO:         c.Bool("async-dio"),
 		EnableAsyncReads:       c.Bool("async-reads"),
-		EnableReaddirplus:      c.Bool("readdirplus"),
+		DisableReaddirplus:     c.Bool("no-readdirplus"),
 		Cheap:                  c.Bool("cheap"),
 		BlockReadCache:         c.Bool("block-read-cache"),
 		BlockReadCacheSize:     c.Uint64("block-read-cache-size"),
 		BlockReadCacheMemRatio: c.Float64("block-read-cache-mem-ratio"),
 		ExplicitDir:            c.Bool("no-implicit-dir"),
 		AttrCacheTTL:           c.Duration("attr-cache-ttl"),
+		InodeCacheLimit:        c.Uint64("inode-cache-limit"),
+		InodeEvictionInterval:  c.Duration("inode-eviction-interval"),
 		HTTPTimeout:            c.Duration("http-timeout"),
 
 		// Common Backend Config
@@ -385,6 +397,11 @@ func PopulateFlags(c *cli.Context) (ret *FlagStorage) {
 		DebugS3:    c.Bool("debug_s3"),
 		Foreground: c.Bool("f"),
 		PProfAddr:  c.String("pprof-addr"),
+	}
+
+	if err := flags.ValidateInodeCache(); err != nil {
+		fmt.Fprintln(cli.ErrWriter, err)
+		return nil
 	}
 
 	// S3

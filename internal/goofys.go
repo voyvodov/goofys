@@ -64,6 +64,10 @@ type Goofys struct {
 	restorers   *Ticket
 
 	blockCache *BlockCache
+
+	evictionMu     sync.Mutex
+	evictionCancel context.CancelFunc
+	evictionDone   chan struct{}
 }
 
 var s3Log = GetLogger("s3")
@@ -243,8 +247,10 @@ func (fs *Goofys) InodeCount() int {
 	var count func(*gofs.Inode) int
 	count = func(n *gofs.Inode) int {
 		result := 1
-		for _, child := range n.Children() {
-			result += count(child)
+		if n.IsDir() {
+			for _, child := range n.Children() {
+				result += count(child)
+			}
 		}
 		return result
 	}
@@ -254,9 +260,19 @@ func (fs *Goofys) InodeCount() int {
 	return count(&fs.root.Inode)
 }
 
-// Destroy is retained for callers constructing an unmounted filesystem.
-// Node and handle lifetimes are managed by go-fuse.
-func (fs *Goofys) Destroy() {}
+// Destroy stops background invalidation. Node and handle lifetimes remain
+// managed by go-fuse. It is safe to call Destroy more than once.
+func (fs *Goofys) Destroy() {
+	fs.evictionMu.Lock()
+	if fs.evictionCancel != nil {
+		fs.evictionCancel()
+	}
+	done := fs.evictionDone
+	fs.evictionMu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
 
 type Mount struct {
 	// Mount Point relative to goofys's root mount.

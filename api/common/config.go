@@ -17,6 +17,7 @@
 package common
 
 import (
+	"fmt"
 	"mime"
 	"net"
 	"net/http"
@@ -49,13 +50,15 @@ type FlagStorage struct {
 	// Tuning
 	EnableAsyncDIO         bool
 	EnableAsyncReads       bool
-	EnableReaddirplus      bool
+	DisableReaddirplus     bool
 	Cheap                  bool
 	ExplicitDir            bool
 	BlockReadCache         bool
 	BlockReadCacheSize     uint64
 	BlockReadCacheMemRatio float64
 	AttrCacheTTL           time.Duration
+	InodeCacheLimit        uint64
+	InodeEvictionInterval  time.Duration
 	HTTPTimeout            time.Duration
 
 	// Mount propagation
@@ -66,6 +69,13 @@ type FlagStorage struct {
 	DebugS3    bool
 	Foreground bool
 	PProfAddr  string
+}
+
+func (flags *FlagStorage) ValidateInodeCache() error {
+	if flags.InodeEvictionInterval < 0 || (flags.InodeCacheLimit != 0 && flags.InodeEvictionInterval == 0) {
+		return fmt.Errorf("--inode-eviction-interval must be positive when --inode-cache-limit is enabled")
+	}
+	return nil
 }
 
 func (flags *FlagStorage) GetMimeType(fileName string) (retMime *string) {

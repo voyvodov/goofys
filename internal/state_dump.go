@@ -23,7 +23,5 @@ func (fs *Goofys) DumpState(w io.Writer) error {
 	var memory runtime.MemStats
 	runtime.ReadMemStats(&memory)
 	state.Goroutines, state.HeapBytes, state.HeapObjects = runtime.NumGoroutine(), memory.HeapAlloc, memory.HeapObjects
-	encoder := json.NewEncoder(w)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(state)
+	return json.NewEncoder(w).Encode(state)
 }

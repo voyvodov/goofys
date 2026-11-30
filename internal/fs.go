@@ -39,17 +39,17 @@ var (
 func (fs *Goofys) NodeOptions() *gofs.Options {
 	flags := fs.flags
 	options := &gofs.Options{
-		EntryTimeout:      &flags.AttrCacheTTL,
-		AttrTimeout:       &flags.AttrCacheTTL,
-		NullPermissions:   true,
-		FirstAutomaticIno: 2,
-		RootStableAttr:    &gofs.StableAttr{Ino: 1},
+		EntryTimeout:    &flags.AttrCacheTTL,
+		AttrTimeout:     &flags.AttrCacheTTL,
+		NullPermissions: true,
+		// FirstAutomaticIno: 2,
+		RootStableAttr: &gofs.StableAttr{Ino: 1},
 	}
 	options.MountOptions = fuse.MountOptions{
 		FsName: fs.bucket, Name: "goofys", Debug: flags.DebugFuse,
 		Logger:             GetStdLogger(NewLogger("fuse"), logrus.DebugLevel),
 		SyncRead:           !flags.EnableAsyncReads,
-		DisableReadDirPlus: !flags.EnableReaddirplus,
+		DisableReadDirPlus: flags.DisableReaddirplus,
 		// Cache reuse is controlled by Open, matching Goofys close-to-open semantics.
 		DisabledCapabilities: fuse.CAP_WRITEBACK_CACHE | fuse.CAP_AUTO_INVAL_DATA,
 		PanicHandler:         func(value any) fuse.Status { return fuse.Status(FusePanicHandler(value)) },
@@ -72,6 +72,9 @@ func (fs *Goofys) NodeOptions() *gofs.Options {
 // MountServer serves the library's node bridge. Goofys implements no raw FUSE
 // operations and keeps no node or handle ID tables.
 func (fs *Goofys) MountServer(mountpoint string) (*fuse.Server, error) {
+	if err := fs.flags.ValidateInodeCache(); err != nil {
+		return nil, err
+	}
 	options := fs.NodeOptions()
 	server, err := fuse.NewServer(fs.raw, mountpoint, &options.MountOptions)
 	if err != nil {
@@ -82,6 +85,8 @@ func (fs *Goofys) MountServer(mountpoint string) (*fuse.Server, error) {
 		_ = server.Unmount()
 		return nil, err
 	}
+	fs.startInodeEviction()
+	go func() { server.Wait(); fs.Destroy() }()
 	return server, nil
 }
 
@@ -128,6 +133,7 @@ func errno(err error) syscall.Errno {
 }
 
 func (in *Inode) entry(out *fuse.EntryOut) {
+	in.recordAccess()
 	in.mu.Lock()
 	out.Attr = in.InflateAttributes()
 	in.mu.Unlock()
@@ -154,6 +160,7 @@ func (in *Inode) findChild(name string) *Inode {
 }
 
 func (in *Inode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*gofs.Inode, syscall.Errno) {
+	in.recordAccess()
 	in.fs.namespaceMu.RLock()
 	defer in.fs.namespaceMu.RUnlock()
 	child := in.findChild(name)
@@ -225,6 +232,7 @@ func (in *Inode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*
 }
 
 func (in *Inode) Getattr(ctx context.Context, fh gofs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	in.recordAccess()
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if in.Invalid {
@@ -249,6 +257,7 @@ func (in *Inode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno 
 }
 
 func (in *Inode) Open(ctx context.Context, flags uint32) (gofs.FileHandle, uint32, syscall.Errno) {
+	in.recordAccess()
 	fh, err := in.OpenFile(caller(ctx))
 	if err != nil {
 		return nil, 0, errno(err)
@@ -265,6 +274,7 @@ func (in *Inode) Open(ctx context.Context, flags uint32) (gofs.FileHandle, uint3
 }
 
 func (in *Inode) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*gofs.Inode, gofs.FileHandle, uint32, syscall.Errno) {
+	in.recordAccess()
 	in.fs.namespaceMu.Lock()
 	defer in.fs.namespaceMu.Unlock()
 	child, fh := in.createObject(name, caller(ctx))
@@ -275,6 +285,7 @@ func (in *Inode) Create(ctx context.Context, name string, flags uint32, mode uin
 }
 
 func (in *Inode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*gofs.Inode, syscall.Errno) {
+	in.recordAccess()
 	in.fs.namespaceMu.Lock()
 	defer in.fs.namespaceMu.Unlock()
 	child, err := in.MkDir(name)
@@ -288,6 +299,7 @@ func (in *Inode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.
 }
 
 func (in *Inode) Unlink(ctx context.Context, name string) syscall.Errno {
+	in.recordAccess()
 	in.fs.namespaceMu.Lock()
 	defer in.fs.namespaceMu.Unlock()
 	cloud, key := in.cloud()
@@ -306,6 +318,7 @@ func (in *Inode) Unlink(ctx context.Context, name string) syscall.Errno {
 }
 
 func (in *Inode) Rmdir(ctx context.Context, name string) syscall.Errno {
+	in.recordAccess()
 	in.fs.namespaceMu.Lock()
 	defer in.fs.namespaceMu.Unlock()
 	if err := in.RmDir(name); err != nil {
@@ -317,6 +330,7 @@ func (in *Inode) Rmdir(ctx context.Context, name string) syscall.Errno {
 }
 
 func (in *Inode) Rename(ctx context.Context, name string, newParent gofs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
+	in.recordAccess()
 	// Object stores cannot atomically implement exchange or no-replace.
 	if flags != 0 {
 		return syscall.ENOTSUP
@@ -325,6 +339,7 @@ func (in *Inode) Rename(ctx context.Context, name string, newParent gofs.InodeEm
 	if !ok || to.fs != in.fs {
 		return syscall.EXDEV
 	}
+	to.recordAccess()
 	in.fs.namespaceMu.Lock()
 	defer in.fs.namespaceMu.Unlock()
 	if in == to && name == newName {
@@ -396,7 +411,11 @@ func (fh *FileHandle) Flush(ctx context.Context) syscall.Errno {
 	return 0
 }
 
-func (fh *FileHandle) Release(ctx context.Context) syscall.Errno { fh.release(); return 0 }
+func (fh *FileHandle) Release(ctx context.Context) syscall.Errno {
+	fh.inode.recordAccess()
+	fh.release()
+	return 0
+}
 
 func copyXattr(dest, value []byte) (uint32, syscall.Errno) {
 	if len(dest) != 0 && len(dest) < len(value) {
@@ -407,6 +426,7 @@ func copyXattr(dest, value []byte) (uint32, syscall.Errno) {
 }
 
 func (in *Inode) Getxattr(ctx context.Context, name string, dest []byte) (uint32, syscall.Errno) {
+	in.recordAccess()
 	value, err := in.GetXattr(name)
 	if err != nil {
 		return 0, errno(err)
@@ -415,6 +435,7 @@ func (in *Inode) Getxattr(ctx context.Context, name string, dest []byte) (uint32
 }
 
 func (in *Inode) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Errno) {
+	in.recordAccess()
 	if in == in.fs.root {
 		return 0, 0
 	}
@@ -431,10 +452,12 @@ func (in *Inode) Listxattr(ctx context.Context, dest []byte) (uint32, syscall.Er
 }
 
 func (in *Inode) Setxattr(ctx context.Context, name string, value []byte, flags uint32) syscall.Errno {
+	in.recordAccess()
 	return errno(in.SetXattr(name, value, flags))
 }
 
 func (in *Inode) Removexattr(ctx context.Context, name string) syscall.Errno {
+	in.recordAccess()
 	return errno(in.RemoveXattr(name))
 }
 
@@ -630,6 +653,7 @@ func (in *Inode) listing() ([]listingEntry, error) {
 }
 
 func (in *Inode) Readdir(ctx context.Context) (gofs.DirStream, syscall.Errno) {
+	in.recordAccess()
 	in.fs.namespaceMu.RLock()
 	defer in.fs.namespaceMu.RUnlock()
 	entries, err := in.listing()
