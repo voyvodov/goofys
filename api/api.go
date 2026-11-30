@@ -33,6 +33,9 @@ func Mount(
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
+	if err := flags.ValidateInodeCache(); err != nil {
+		return nil, nil, err
+	}
 	if flags.DebugFuse {
 		GetLogger("fuse").Level = logrus.DebugLevel
 		log.Level = logrus.DebugLevel

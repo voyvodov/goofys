@@ -16,9 +16,9 @@ func TestFuseCapabilityFlags(t *testing.T) {
 		{name: "defaults"},
 		{name: "direct IO", args: []string{"--async-dio"}, want: [3]bool{true, false, false}},
 		{name: "buffered reads", args: []string{"--async-reads"}, want: [3]bool{false, true, false}},
-		{name: "directory attributes", args: []string{"--readdirplus"}, want: [3]bool{false, false, true}},
-		{name: "combined", args: []string{"--async-dio", "--async-reads", "--readdirplus"}, want: [3]bool{true, true, true}},
-		{name: "explicitly disabled", args: []string{"--async-dio=false", "--async-reads=false", "--readdirplus=false"}},
+		{name: "disable directory attributes", args: []string{"--no-readdirplus"}, want: [3]bool{false, false, true}},
+		{name: "combined", args: []string{"--async-dio", "--async-reads", "--no-readdirplus"}, want: [3]bool{true, true, true}},
+		{name: "explicit defaults", args: []string{"--async-dio=false", "--async-reads=false", "--no-readdirplus=false"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := NewApp()
@@ -26,7 +26,7 @@ func TestFuseCapabilityFlags(t *testing.T) {
 			app.Action = func(c *cli.Context) error {
 				called = true
 				flags := PopulateFlags(c)
-				got := [3]bool{flags.EnableAsyncDIO, flags.EnableAsyncReads, flags.EnableReaddirplus}
+				got := [3]bool{flags.EnableAsyncDIO, flags.EnableAsyncReads, flags.DisableReaddirplus}
 				if got != tc.want {
 					t.Fatalf("FUSE flags = %v; want %v", got, tc.want)
 				}

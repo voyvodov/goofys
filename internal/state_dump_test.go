@@ -18,6 +18,9 @@ func TestDumpStateIncludesSummary(t *testing.T) {
 	if err := fs.DumpState(&buf); err != nil {
 		t.Fatal(err)
 	}
+	if bytes.Count(buf.Bytes(), []byte("\n")) != 1 || !bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
+		t.Fatalf("state dump must occupy one newline-terminated line: %q", buf.Bytes())
+	}
 	var state filesystemState
 	if err := json.Unmarshal(buf.Bytes(), &state); err != nil {
 		t.Fatal(err)

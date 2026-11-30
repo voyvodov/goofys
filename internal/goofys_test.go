@@ -1684,7 +1684,7 @@ func (s *GoofysTest) TestFuse(t *C) {
 func (s *GoofysTest) TestFuseReaddirplus(t *C) {
 	s.fs.flags.EnableAsyncDIO = true
 	s.fs.flags.EnableAsyncReads = true
-	s.fs.flags.EnableReaddirplus = true
+	s.fs.flags.DisableReaddirplus = false
 	s.TestFuse(t)
 }
 

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -14,41 +17,79 @@ import (
 	"github.com/voyvodov/goofys/internal"
 )
 
-func TestSIGHUPWritesStateDump(t *testing.T) {
+func TestSIGHUPLogsStateDump(t *testing.T) {
 	if os.Getenv("GOOFYS_TEST_SIGHUP") == "1" {
 		registerSIGINTHandler(&internal.Goofys{}, &common.FlagStorage{})
 		if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 			t.Fatal(err)
 		}
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-			files, _ := filepath.Glob(filepath.Join(os.TempDir(), "goofys-state-*.json"))
-			if len(files) == 1 {
-				data, err := os.ReadFile(files[0])
-				if err == nil && json.Valid(data) {
-					return
-				}
-			}
-			time.Sleep(10 * time.Millisecond)
+		// Keep the signal handler alive until the parent has read both dumps.
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			t.Fatal(err)
 		}
-		t.Fatal("SIGHUP did not produce a state dump")
+		return
 	}
 	directory := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSIGHUPWritesStateDump$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSIGHUPLogsStateDump$")
 	cmd.Env = append(os.Environ(), "GOOFYS_TEST_SIGHUP=1", "TMPDIR="+directory)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("SIGHUP subprocess failed: %v\n%s", err, output)
-	}
-	files, err := filepath.Glob(filepath.Join(directory, "goofys-state-*.json"))
-	if err != nil || len(files) != 1 {
-		t.Fatalf("dump files = %v, %v", files, err)
-	}
-	info, err := os.Stat(files[0])
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
-		t.Fatalf("dump permissions = %v; want 0600", info.Mode().Perm())
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		if cmd.ProcessState == nil {
+			_ = cmd.Wait()
+		}
+	}()
+	scanner := bufio.NewScanner(stderr)
+	for i := 0; i < 2; i++ {
+		if i != 0 {
+			if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !scanner.Scan() {
+			t.Fatalf("missing SIGHUP log %d: %v", i+1, scanner.Err())
+		}
+		prefix, payload, ok := strings.Cut(scanner.Text(), "Current state: ")
+		if !ok || !strings.Contains(prefix, "main.INFO ") {
+			t.Fatalf("expected INFO state dump, got %q", scanner.Text())
+		}
+		var state struct {
+			CapturedAt time.Time `json:"captured_at"`
+			InodeCount *int      `json:"inode_count"`
+		}
+		if err := json.Unmarshal([]byte(payload), &state); err != nil {
+			t.Fatalf("SIGHUP dump %d in log: %v", i+1, err)
+		}
+		if state.CapturedAt.IsZero() || state.InodeCount == nil || *state.InodeCount != 0 {
+			t.Fatalf("invalid state dump: %+v", state)
+		}
+	}
+	if err := stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("SIGHUP subprocess failed: %v", err)
+	}
+	if bytes.Contains(stdout.Bytes(), []byte("captured_at")) {
+		t.Fatalf("state dump leaked to stdout: %q", stdout.Bytes())
+	}
+	files, err := os.ReadDir(directory)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("unexpected dump files: %v, %v", files, err)
 	}
 }

@@ -343,12 +343,12 @@ func TestNativeCapabilityOptions(t *testing.T) {
 	fs := newTestFS()
 	options := fs.NodeOptions()
 	cacheMask := uint64(fuse.CAP_WRITEBACK_CACHE | fuse.CAP_AUTO_INVAL_DATA)
-	if !options.SyncRead || !options.DisableReadDirPlus || options.DisabledCapabilities&cacheMask != cacheMask {
+	if !options.SyncRead || options.DisableReadDirPlus || options.DisabledCapabilities&cacheMask != cacheMask {
 		t.Fatal("default capabilities changed")
 	}
-	fs.flags.EnableAsyncReads, fs.flags.EnableAsyncDIO, fs.flags.EnableReaddirplus = true, true, true
+	fs.flags.EnableAsyncReads, fs.flags.EnableAsyncDIO, fs.flags.DisableReaddirplus = true, true, true
 	options = fs.NodeOptions()
-	if options.SyncRead || options.DisableReadDirPlus || options.ExtraCapabilities&fuse.CAP_ASYNC_DIO == 0 {
+	if options.SyncRead || !options.DisableReadDirPlus || options.ExtraCapabilities&fuse.CAP_ASYNC_DIO == 0 {
 		t.Fatal("explicit capabilities ignored")
 	}
 }

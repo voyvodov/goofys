@@ -64,6 +64,9 @@ type Inode struct {
 	ImplicitDir bool
 
 	fileHandles int32
+	dirHandles  atomic.Int32
+	lastUsed    atomic.Int64
+	lastNotify  atomic.Int64
 
 	userMetadata map[string][]byte
 	s3Metadata   map[string][]byte
@@ -92,6 +95,7 @@ func NewInode(fs *Goofys, parent *Inode, name *string) (inode *Inode) {
 		inode.storage, inode.key = parent.cloud()
 		inode.key = appendChildName(inode.key, *name)
 	}
+	inode.recordAccess()
 	return
 }
 

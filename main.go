@@ -16,6 +16,7 @@
 package main
 
 import (
+	"bytes"
 	"strconv"
 
 	goofys "github.com/voyvodov/goofys/api"
@@ -80,22 +81,12 @@ func registerSIGINTHandler(fs *Goofys, flags *FlagStorage) {
 }
 
 func dumpState(fs *Goofys) {
-	file, err := os.CreateTemp("", "goofys-state-*.json")
-	if err != nil {
-		log.Errorf("Unable to create state dump: %v", err)
-		return
-	}
-	err = fs.DumpState(file)
-	closeErr := file.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		_ = os.Remove(file.Name())
+	var state bytes.Buffer
+	if err := fs.DumpState(&state); err != nil {
 		log.Errorf("Unable to write state dump: %v", err)
 		return
 	}
-	log.Infof("State dump written to %s", file.Name())
+	log.Infof("Current state: %s", bytes.TrimSuffix(state.Bytes(), []byte("\n")))
 }
 
 var waitedForSignal os.Signal
