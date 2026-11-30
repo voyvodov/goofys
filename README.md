@@ -109,6 +109,12 @@ Directory listings cache object metadata separately from the live inode tree.
 | `--block-read-cache` | Off | Enables the optional in-memory block read-ahead cache. |
 | `--cache` | Off | Enables the external catfs disk data cache; requires catfs and `-o allow_other`. |
 
+The block read cache retains files that fit its capacity and reused ranges of
+larger files. For a cold sequential scan of a file larger than the cache, Goofys
+switches to pooled streaming after at least 20 MiB, once the current cache
+request has been consumed. Seeking restores cached reads. This preserves
+small-file caching while avoiding cache churn during large scans.
+
 `--attr-cache-ttl` replaces the former `--stat-cache-ttl` and `--type-cache-ttl`
 options. `--inode-cache-ttl` has also been removed. Metadata TTLs affect how soon
 external changes can be discovered; they do not impose a memory limit.

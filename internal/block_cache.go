@@ -1,401 +1,272 @@
 package internal
 
 import (
-	. "github.com/voyvodov/goofys/api/common"
-
-	"fmt"
 	"io"
-	"math"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/pbnjay/memory"
+	. "github.com/voyvodov/goofys/api/common"
 )
 
-// file smaller than this will be read at once
-const blockCacheReadAllSize = 20 * 1024 * 1024 // 20MiB
-
-// maximum number of threads working on prefetch or readahead
-// note: prefetch is to utilize latency and match throughput; readahead is to
-// aggressively read future reads
+const blockCacheReadAllSize = 20 * 1024 * 1024 // 20MiB per storage request
 const maxPrefetchThreads = int32(16)
 
 type cacheKey struct {
 	inode uint64
-	blkID uint64 // ID of the block (offset div by BLOCK_SIZE)
+	blkID uint64
 }
 
+// CacheValue holds a block whose Data and Err are immutable after ready closes.
 type CacheValue struct {
-	mu   sync.RWMutex
-	Data []byte // nil if error is present
-	Err  error  // should be checked before trying to access the value
+	ready   chan struct{}
+	Data    []byte
+	Err     error
+	readEnd uint64 // end of the storage request that supplied this block
 }
 
-// BlockCache is cache for read-only files based on large blocks
+// BlockCache shares completed and in-flight reads across file handles.
 type BlockCache struct {
-	mu        sync.RWMutex
+	mu        sync.Mutex
 	lru       *lru.Cache[cacheKey, *CacheValue]
+	loading   map[cacheKey]*CacheValue
 	blockSize uint64
+	capacity  int
 
-	// number of alive prefetch threads
+	readAheadBlocks    int
+	prefetchBlocks     int // reserved speculative blocks, protected by mu
 	numPrefetchThreads int32
-
-	nrLatencyBlock    int // max blocks that can be read without more latency
-	nrThroughputBlock int // min blocks that can be read with max throughput
-	benchmarkDone     sync.WaitGroup
-	benchmarkOnce     sync.Once
 }
 
-// result of reading the cache
 type cacheReadResult struct {
-	blkID uint64      // block ID
-	block *CacheValue // the cache block; guaranteed to be non-nil
-
-	// whether this block is newly created; if it is true, write lock of block
-	// is acquired
-	isNewAlloc bool
+	key      cacheKey
+	block    *CacheValue
+	prefetch bool
 }
 
 func NewBlockCache(flags *FlagStorage) *BlockCache {
-	size := int(float64(memory.TotalMemory()/flags.BlockReadCacheSize) *
-		flags.BlockReadCacheMemRatio)
-	size = MaxInt(size,
-		(blockCacheReadAllSize*2-1)/int(flags.BlockReadCacheSize)+1)
+	size := int(float64(memory.TotalMemory()/flags.BlockReadCacheSize) * flags.BlockReadCacheMemRatio)
+	size = MaxInt(size, (blockCacheReadAllSize*2-1)/int(flags.BlockReadCacheSize)+1)
 	cache, err := lru.New[cacheKey, *CacheValue](size)
 	if err != nil {
 		log.Panic("failed to allocate LRU cache", err)
 	}
 	log.Infof("block cache: size=%d mem=%.2fGiB", size,
 		float64(size)*float64(flags.BlockReadCacheSize)/1024/1024/1024)
-	ret := &BlockCache{
-		lru:       cache,
-		blockSize: flags.BlockReadCacheSize,
+	return &BlockCache{
+		lru:             cache,
+		loading:         make(map[cacheKey]*CacheValue),
+		blockSize:       flags.BlockReadCacheSize,
+		capacity:        size,
+		readAheadBlocks: MaxInt(1, int(blockCacheReadAllSize/flags.BlockReadCacheSize)),
 	}
-	ret.benchmarkDone.Add(1)
-	return ret
 }
 
-// Remove cache entries for a specific inode
+// RemoveCache also detaches pending reads so they cannot repopulate invalid data.
 func (bc *BlockCache) RemoveCache(inode *Inode) {
-	var keys []cacheKey
-	var key cacheKey
+	id := inode.StableAttr().Ino
 	bc.mu.Lock()
 	defer bc.mu.Unlock()
-
-	for _, key = range bc.lru.Keys() {
-		if key.inode == inode.StableAttr().Ino {
-			keys = append(keys, key)
+	for _, key := range bc.lru.Keys() {
+		if key.inode == id {
+			bc.lru.Remove(key)
 		}
 	}
-
-	for _, key = range keys {
-		bc.lru.Remove(key)
+	for key := range bc.loading {
+		if key.inode == id {
+			delete(bc.loading, key)
+		}
 	}
 }
 
-// Get a cache node containing given offset (which must be within the file
-// size); this function requests the remote header if cache is unavailable yet.
-// Remember to check the error marker before accessing the data.
-// If aggressive_prefetch is true, will try to prefetch further blocks.
-func (bc *BlockCache) Get(fh *FileHandle, offset uint64) (
-	cacheBlock *CacheValue, cacheOffset uint64) {
+func blockCacheFileSize(inode *Inode) uint64 {
+	inode.mu.Lock()
+	defer inode.mu.Unlock()
+	return inode.Attributes.Size
+}
 
-	fileSize := fh.inode.Attributes.Size
+// cached is called with mu held. Speculation must not promote cached blocks:
+// only actual reads should affect their LRU position.
+func (bc *BlockCache) cached(key cacheKey, demand bool) *CacheValue {
+	if block := bc.loading[key]; block != nil {
+		return block
+	}
+	if demand {
+		block, _ := bc.lru.Get(key)
+		return block
+	}
+	block, _ := bc.lru.Peek(key)
+	return block
+}
+
+func (bc *BlockCache) allocate(key cacheKey, prefetch bool) cacheReadResult {
+	block := &CacheValue{ready: make(chan struct{})}
+	bc.loading[key] = block
+	if prefetch {
+		bc.prefetchBlocks++
+	}
+	return cacheReadResult{key: key, block: block, prefetch: prefetch}
+}
+
+// Get waits only for the requested block, while a bounded batch may continue
+// loading behind it. Pending reads stay outside the LRU so eviction cannot
+// cause another handle to download the same pending block again.
+// The final result reports a demand miss, excluding already pending reads.
+func (bc *BlockCache) Get(fh *FileHandle, offset uint64) (*CacheValue, uint64, bool) {
+	fileSize := blockCacheFileSize(fh.inode)
 	assert(offset < fileSize, "invalid Get")
-
-	blkID := offset / bc.blockSize
-	cacheOffset = blkID * bc.blockSize
-
-	headRead := bc.getOrAllocate(fh.inode, blkID)
-	cacheBlock = headRead.block
-
-	if headRead.isNewAlloc {
-		var blocks []cacheReadResult
-
-		if fileSize <= blockCacheReadAllSize {
-			numBlocks := int(
-				DivUpUint64(fileSize, bc.blockSize) - headRead.blkID)
-			blocks = make([]cacheReadResult, 0, numBlocks)
-			blocks = append(blocks, headRead)
-			blocks = append(blocks,
-				bc.getOrAllocateMany(fh.inode, blkID+1, numBlocks-1)...)
-		} else {
-			bc.ensureBenchmark(fh)
-			blocks = bc.getReadAheadBlocks(fh, headRead)
-		}
-
-		assert(len(blocks) > 0, "invalid read ahead blocks")
-		if len(blocks) == 1 {
-			bc.readMultipleBlocks(fh, blocks, false)
-		} else {
-			go bc.readMultipleBlocks(
-				fh, blocks,
-				fileSize > blockCacheReadAllSize &&
-					len(blocks) > bc.nrLatencyBlock)
-		}
-	}
-
-	cacheBlock.mu.RLock() // wait the writer to finish
-	defer cacheBlock.mu.RUnlock()
-	assert((cacheBlock.Err == nil) == (cacheBlock.Data != nil),
-		"block not read")
-	return
-}
-
-// Start a thread to do read ahead at given location. Return false if prefetch
-// threads are exhausted, and true otherwise.
-func (bc *BlockCache) StartReadAhead(
-	fh *FileHandle, offset uint64, size uint64) bool {
-
-	assert(size > 0 && offset < fh.inode.Attributes.Size, "invalid readahead")
-
-	if !bc.acquirePrefetchThread() {
-		return false
-	}
-
-	head := bc.getOrAllocate(fh.inode, offset/bc.blockSize)
-	if !head.isNewAlloc {
-		// already cached (probably being worked on by existing read ahead), do
-		// not try to read again
-		bc.releasePrefetchThread()
-		return true
-	}
-
-	go func() {
-		nrBlock := int(DivUpUint64(
-			MinUInt64(fh.inode.Attributes.Size, offset+size),
-			bc.blockSize) - head.blkID)
-		assert(nrBlock > 0, "invalid nrBlock")
-		blocks := make([]cacheReadResult, 0, nrBlock)
+	key := cacheKey{fh.inode.StableAttr().Ino, offset / bc.blockSize}
+	bc.mu.Lock()
+	block := bc.cached(key, true)
+	miss := block == nil
+	var blocks []cacheReadResult
+	if block == nil {
+		head := bc.allocate(key, false)
+		block = head.block
 		blocks = append(blocks, head)
-		blocks = append(blocks,
-			bc.getOrAllocateMany(fh.inode, head.blkID+1, nrBlock-1)...)
-		bc.readMultipleBlocks(fh, blocks, true)
-	}()
-	return true
-}
-
-// Read into consicutive blocks.
-// Write locks will be released after the read is finished.
-// If ownPrefetchThread is true, the prefetch thread will be released
-func (bc *BlockCache) readMultipleBlocks(
-	fh *FileHandle, blocks []cacheReadResult, ownPrefetchThread bool) {
-
-	assert(len(blocks) > 0 && blocks[0].isNewAlloc,
-		"empty blocks for readMultipleBlocks")
-
-	for i := 0; i < len(blocks); i++ {
-		assert(blocks[i].blkID-blocks[0].blkID == uint64(i),
-			"block not consecutive")
-	}
-
-	// remove trailing blocks that are already prepared
-	for !blocks[len(blocks)-1].isNewAlloc {
-		blocks = blocks[:len(blocks)-1]
-	}
-
-	totSize := MinUInt64(
-		bc.blockSize*uint64(len(blocks)),
-		fh.inode.Attributes.Size-blocks[0].blkID*bc.blockSize)
-	resp, err := fh.cloud.GetBlob(&GetBlobInput{
-		Key:   fh.key,
-		Start: blocks[0].blkID * bc.blockSize,
-		Count: totSize,
-	})
-	finished := 0
-
-	// release the thread, and set error markers
-	defer func() {
-		if ownPrefetchThread {
-			bc.releasePrefetchThread()
-		}
-
-		for i := finished; i < len(blocks); i++ {
-			assert(err != nil, "unhandled block read")
-			if blocks[i].isNewAlloc {
-				c := blocks[i].block
-				c.Err = err
-				c.mu.Unlock()
+		maxBlocks := min(bc.readAheadBlocks, int(DivUpUint64(fileSize, bc.blockSize)-key.blkID))
+		if maxBlocks > 1 && bc.acquirePrefetchThread() {
+			for i := 1; i < maxBlocks && bc.prefetchBlocks < bc.capacity/2; i++ {
+				next := cacheKey{key.inode, key.blkID + uint64(i)}
+				if bc.cached(next, false) != nil {
+					break
+				}
+				blocks = append(blocks, bc.allocate(next, true))
+			}
+			if len(blocks) == 1 {
+				bc.releasePrefetchThread()
 			}
 		}
-	}()
+	}
+	bc.mu.Unlock()
+	if len(blocks) == 1 {
+		bc.readMultipleBlocks(fh, blocks, fileSize, false)
+	} else if len(blocks) > 1 {
+		go bc.readMultipleBlocks(fh, blocks, fileSize, true)
+	}
+	<-block.ready
+	return block, key.blkID * bc.blockSize, miss
+}
 
+// StartReadAhead fills all holes in the range, including a partial final block.
+// False means that some blocks could not be scheduled; callers should retry
+// that range later. All callers share the worker and speculative-block limits.
+func (bc *BlockCache) StartReadAhead(fh *FileHandle, offset, size uint64) bool {
+	fileSize := blockCacheFileSize(fh.inode)
+	if size == 0 || offset >= fileSize {
+		return true
+	}
+	end := DivUpUint64(offset+min(size, fileSize-offset), bc.blockSize)
+	id := fh.inode.StableAttr().Ino
+	bc.mu.Lock()
+	var runs [][]cacheReadResult
+	worker := false
+	complete := true
+	for blkID := offset / bc.blockSize; blkID < end; blkID++ {
+		key := cacheKey{id, blkID}
+		if bc.cached(key, false) != nil {
+			continue
+		}
+		if bc.prefetchBlocks >= bc.capacity/2 || (!worker && !bc.acquirePrefetchThread()) {
+			complete = false
+			break
+		}
+		worker = true
+		block := bc.allocate(key, true)
+		last := len(runs) - 1
+		if last < 0 || runs[last][len(runs[last])-1].key.blkID+1 != blkID {
+			runs = append(runs, []cacheReadResult{block})
+		} else {
+			runs[last] = append(runs[last], block)
+		}
+	}
+	bc.mu.Unlock()
+	if worker {
+		go func() {
+			defer bc.releasePrefetchThread()
+			for _, blocks := range runs {
+				bc.readMultipleBlocks(fh, blocks, fileSize, false)
+			}
+		}()
+	}
+	return complete
+}
+
+func (bc *BlockCache) finish(read cacheReadResult, data []byte, err error) {
+	bc.mu.Lock()
+	defer bc.mu.Unlock()
+	read.block.Data, read.block.Err = data, err
+	if bc.loading[read.key] == read.block {
+		delete(bc.loading, read.key)
+		if err == nil {
+			bc.lru.Add(read.key, read.block)
+		}
+	}
+	if read.prefetch {
+		bc.prefetchBlocks--
+	}
+	close(read.block.ready)
+}
+
+// Every run contains only newly reserved, consecutive blocks. Cached gaps are
+// separate requests, so they are never downloaded or allocated a second time.
+func (bc *BlockCache) readMultipleBlocks(fh *FileHandle, blocks []cacheReadResult, fileSize uint64, ownWorker bool) {
+	finished := 0
+	var err error
+	defer func() {
+		for ; finished < len(blocks); finished++ {
+			bc.finish(blocks[finished], nil, err)
+		}
+		if ownWorker {
+			bc.releasePrefetchThread()
+		}
+	}()
+	start := blocks[0].key.blkID * bc.blockSize
+	size := min(uint64(len(blocks))*bc.blockSize, fileSize-start)
+	for _, read := range blocks {
+		read.block.readEnd = start + size
+	}
+	response, err := fh.cloud.GetBlob(&GetBlobInput{Key: fh.key, Start: start, Count: size})
 	if err != nil {
 		return
 	}
-
-	reader := resp.Body
-	defer reader.Close()
-
-	remainSize := totSize
-
+	defer response.Body.Close()
 	for ; finished < len(blocks); finished++ {
-		blkDone := 0
-		curRead := 0
-		assert(remainSize > 0, "remain_size=0: blocks exceed file size")
-		bufSize := int(MinUInt64(remainSize, bc.blockSize))
-		remainSize -= uint64(bufSize)
-		buf := make([]byte, bufSize)
-		for blkDone < bufSize {
-			curRead, err = reader.Read(buf[blkDone:])
-			blkDone += curRead
-			if err != nil && (err != io.EOF || blkDone != bufSize) {
-				// the deferred function will set error markers
-				return
+		buf := make([]byte, min(size, bc.blockSize))
+		_, err = io.ReadFull(response.Body, buf)
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
 			}
+			return
 		}
-		if blocks[finished].isNewAlloc {
-			c := blocks[finished].block
-			c.Data = buf
-			c.mu.Unlock()
-		}
+		size -= uint64(len(buf))
+		bc.finish(blocks[finished], buf, nil)
 	}
 }
 
-// Get blocks for read ahead; blk_id is the first block requested by client
-// This function also acquires a prefetch thread if return length is more than
-// latency_blocks
-func (bc *BlockCache) getReadAheadBlocks(
-	fh *FileHandle, head cacheReadResult) (ret []cacheReadResult) {
-
-	ret = make([]cacheReadResult, 0, bc.nrThroughputBlock)
-	ret = append(ret, head)
-
-	// max number of blocks to read
-	maxBlocks := int(MinUInt64(
-		DivUpUint64(fh.inode.Attributes.Size, bc.blockSize)-head.blkID,
-		uint64(bc.nrThroughputBlock)))
-
-	ret = append(ret, bc.getOrAllocateMany(fh.inode, head.blkID+1,
-		MinInt(maxBlocks, bc.nrLatencyBlock)-1)...)
-
-	if bc.nrLatencyBlock >= maxBlocks {
-		return
-	}
-
-	assert(len(ret) == bc.nrLatencyBlock, "ret size does not match")
-
-	if !bc.acquirePrefetchThread() {
-		return
-	}
-
-	// read ahead to get max throughput, but stop at the first existing block
-	ret = append(ret,
-		bc.getOrAllocateMany2(
-			fh.inode,
-			head.blkID+uint64(bc.nrLatencyBlock),
-			maxBlocks-bc.nrLatencyBlock,
-			true)...)
-
-	if len(ret) == bc.nrLatencyBlock {
-		// no new blocks are added
-		bc.releasePrefetchThread()
-	}
-
-	return
-}
-
-// try to acquire a prefetch thread; return false if the limit is reached
 func (bc *BlockCache) acquirePrefetchThread() bool {
-	num := atomic.AddInt32(&bc.numPrefetchThreads, 1)
-	if num > maxPrefetchThreads {
-		bc.releasePrefetchThread()
-		assert(num <= maxPrefetchThreads+10,
-			"num_prefetch_threads too high")
-		return false
+	for {
+		num := atomic.LoadInt32(&bc.numPrefetchThreads)
+		if num >= maxPrefetchThreads {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&bc.numPrefetchThreads, num, num+1) {
+			return true
+		}
 	}
-	return true
 }
 
 func (bc *BlockCache) releasePrefetchThread() {
-	num := atomic.AddInt32(&bc.numPrefetchThreads, -1)
-	assert(num >= 0, "num_prefetch_threads < 0")
+	assert(atomic.AddInt32(&bc.numPrefetchThreads, -1) >= 0, "num_prefetch_threads < 0")
 }
 
-// Get a cache block. new_alloc indicates if this block is newly allocated. If
-// it is true, the write lock is acquired, and the caller should fill in the
-// data.
-func (bc *BlockCache) getOrAllocate(
-	inode *Inode, blkID uint64) (ret cacheReadResult) {
-	return bc.getOrAllocateMany(inode, blkID, 1)[0]
-}
-
-// Get consecutive cache blocks starting at blk_id
-func (bc *BlockCache) getOrAllocateMany(
-	inode *Inode, blkID uint64, num int) (ret []cacheReadResult) {
-	return bc.getOrAllocateMany2(inode, blkID, num, false)
-}
-
-// return immediately if requireNewAlloc is true but the block already exists
-func (bc *BlockCache) getOrAllocateMany2(
-	inode *Inode, blkID uint64, num int, requireNewAlloc bool) (
-	ret []cacheReadResult) {
-
-	assert(num >= 0, "invalid num")
-	ret = make([]cacheReadResult, 0, num)
-
-	if num == 0 {
-		return nil
-	}
-
-	var ok bool
-	var block *CacheValue
-
-	hasBcWriteLock := false
-	bc.mu.RLock()
-
-	for i := 0; i < num; i++ {
-		key := cacheKey{inode.StableAttr().Ino, blkID + uint64(i)}
-		assert(key.blkID*bc.blockSize < inode.Attributes.Size,
-			"block exceeds file size")
-
-		block, ok = bc.lru.Get(key)
-		if ok {
-			if requireNewAlloc {
-				break
-			}
-			ret = append(ret, cacheReadResult{
-				blkID:      key.blkID,
-				block:      block,
-				isNewAlloc: false,
-			})
-			continue
-		}
-
-		if !hasBcWriteLock {
-			bc.mu.RUnlock()
-			bc.mu.Lock()
-			i-- // try getting again with write lock
-			hasBcWriteLock = true
-			continue
-		}
-
-		// create a new block now
-		block = &CacheValue{}
-		block.mu.Lock() // acquire cache wlock before returning
-		ret = append(ret, cacheReadResult{
-			blkID:      key.blkID,
-			block:      block,
-			isNewAlloc: true,
-		})
-		bc.lru.Add(key, block)
-	}
-
-	if hasBcWriteLock {
-		bc.mu.Unlock()
-	} else {
-		bc.mu.RUnlock()
-	}
-	return
-}
-
-// remove a cache entry, usually used due to read error
 func (bc *BlockCache) Remove(inode *Inode, offset uint64) {
 	key := cacheKey{inode.StableAttr().Ino, offset / bc.blockSize}
 	bc.mu.Lock()
 	bc.lru.Remove(key)
+	delete(bc.loading, key)
 	bc.mu.Unlock()
 }
 
@@ -403,114 +274,4 @@ func assert(cond bool, msg string) {
 	if !cond {
 		panic(msg)
 	}
-}
-
-// Run the benchmark if it is not done; file size must be at least
-// BLOCK_CACHE_FILE_SIZE_MIN
-func (bc *BlockCache) ensureBenchmark(fh *FileHandle) {
-
-	// run a single benchmark and return its execution time in seconds
-	benchmarkOne := func(size int) (secs float64) {
-		buf := make([]byte, size)
-
-		do := func() float64 {
-			begin := time.Now()
-			resp, err := fh.cloud.GetBlob(&GetBlobInput{
-				Key:   fh.key,
-				Start: 0,
-				Count: uint64(size),
-			})
-			if err != nil {
-				panic(fmt.Sprintf("failed to benchmark: %v", err))
-			}
-			reader := resp.Body
-			defer reader.Close()
-			done := 0
-			var n int
-			for done < size {
-				n, err = reader.Read(buf[done:])
-				done += n
-				if err != nil && (err != io.EOF || done != size) {
-					panic(fmt.Sprintf("failed to benchmark: %v", err))
-				}
-			}
-			return time.Since(begin).Seconds()
-		}
-
-		do() // warm up
-
-		nrun := 0
-		totTime := float64(0)
-		totTime2 := float64(0)
-		var std float64
-		for {
-			nrun++
-			thisTime := do()
-			totTime += thisTime
-			totTime2 += thisTime * thisTime
-			if nrun >= 2 && totTime >= 0.1 {
-				n := float64(nrun)
-				mean := totTime / n
-				std = math.Sqrt(math.Max(
-					(totTime2/n-mean*mean)*(1+1/(n-1)), 0))
-				if std/mean < 0.1 || totTime > 2 {
-					secs = mean
-					break
-				}
-			}
-		}
-		fuseLog.Infof("benchmark: size=%.2fMiB time=%.2fms"+
-			"(+-%.2f) thrpt=%.2fMiB/s (%d runs, tot %.2fs)",
-			float64(size)/1024/1024, secs*1000, std*1000,
-			float64(size)/1024/1024/secs, nrun, totTime)
-		return secs
-	}
-
-	benchmark := func() {
-		blockSize := int(bc.blockSize)
-		latency := benchmarkOne(blockSize)
-		throughput := blockCacheReadAllSize /
-			benchmarkOne(blockCacheReadAllSize)
-
-		maxNrBlock := blockCacheReadAllSize / blockSize
-
-		nrBlock := 2
-		bc.nrLatencyBlock = maxNrBlock
-		for nrBlock < maxNrBlock {
-			curLat := benchmarkOne(blockSize * nrBlock)
-			if curLat > latency*1.2 {
-				bc.nrLatencyBlock = nrBlock / 2
-				break
-			}
-			nrBlock *= 2
-		}
-
-		nrBlock = maxNrBlock / 2
-		bc.nrThroughputBlock = bc.nrLatencyBlock
-		for nrBlock > bc.nrLatencyBlock {
-			size := blockSize * nrBlock
-			curThrpt := float64(size) / benchmarkOne(size)
-			if curThrpt < throughput*0.8 {
-				bc.nrThroughputBlock = nrBlock * 2
-				break
-			}
-			nrBlock /= 2
-		}
-		bc.benchmarkDone.Done()
-
-		blockSizeMb := float64(blockSize) / 1024 / 1024
-		fuseLog.Infof(
-			"block cache benchmark: latency=%.2fms throughput=%.2fMiB/s"+
-				" latency_blocks=%d(%.2fMiB) throughput_blocks=%d(%.2fMiB)",
-			latency*1000, throughput/1024/1024,
-			bc.nrLatencyBlock,
-			float64(bc.nrLatencyBlock)*blockSizeMb,
-			bc.nrThroughputBlock,
-			float64(bc.nrThroughputBlock)*blockSizeMb)
-	}
-
-	bc.benchmarkOnce.Do(benchmark)
-	bc.benchmarkDone.Wait()
-	assert(0 < bc.nrLatencyBlock && bc.nrLatencyBlock <= bc.nrThroughputBlock,
-		"invalid benchmark result")
 }

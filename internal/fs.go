@@ -218,6 +218,9 @@ func (in *Inode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*
 			(child.knownETag != nil && discovered.knownETag != nil && *child.knownETag != *discovered.knownETag)
 		if changed {
 			child.invalidateCache = true
+			if in.fs.blockCache != nil {
+				in.fs.blockCache.RemoveCache(child)
+			}
 		}
 		if discovered.Attributes.Mtime.IsZero() {
 			discovered.Attributes.Mtime = child.Attributes.Mtime
