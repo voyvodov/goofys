@@ -13,7 +13,6 @@ import (
 	"sort"
 	"syscall"
 
-	"github.com/jacobsa/fuse"
 	"golang.org/x/oauth2/google"
 	"golang.org/x/sync/errgroup"
 	. "gopkg.in/check.v1"
@@ -276,13 +275,13 @@ func (s *GCSBackendTest) TestGCSBackend_Init_Authenticated_ReadOnlyAccess(c *C) 
 func (s *GCSBackendTest) TestGCSBackend_HeadBlob_NotExist(c *C) {
 	objKey := RandStringBytesMaskImprSrc(16)
 	_, err := s.gcsBackend.HeadBlob(&HeadBlobInput{Key: objKey})
-	c.Assert(err, Equals, fuse.ENOENT)
+	c.Assert(err, Equals, syscall.ENOENT)
 }
 
 func (s *GCSBackendTest) TestGCSBackend_GetBlob_NotExist(c *C) {
 	objKey := RandStringBytesMaskImprSrc(16)
 	_, err := s.gcsBackend.GetBlob(&GetBlobInput{Key: objKey})
-	c.Assert(err, Equals, fuse.ENOENT)
+	c.Assert(err, Equals, syscall.ENOENT)
 }
 
 func (s *GCSBackendTest) TestGCSBackend_GetFullBlob(c *C) {
@@ -581,5 +580,5 @@ func (s *GCSBackendTest) TestGCSBackend_MultipartUpload_Abort(c *C) {
 	c.Assert(err, IsNil)
 
 	_, err = s.gcsBackend.HeadBlob(&HeadBlobInput{Key: src})
-	c.Assert(err, Equals, fuse.ENOENT)
+	c.Assert(err, Equals, syscall.ENOENT)
 }

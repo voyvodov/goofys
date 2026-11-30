@@ -29,7 +29,7 @@ import (
 	"os/signal"
 	"os/user"
 	"reflect"
-	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,13 +50,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/jacobsa/fuse"
-	"github.com/jacobsa/fuse/fuseops"
-	"github.com/jacobsa/fuse/fuseutil"
+	"github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/sirupsen/logrus"
-
-	"runtime/debug"
 
 	. "gopkg.in/check.v1"
 )
@@ -670,7 +666,7 @@ func (s *GoofysTest) SetUpTest(t *C) {
 		s.setupDefaultEnv(t, false)
 	} else {
 		_, err := s.cloud.MakeBucket(&MakeBucketInput{})
-		if err == fuse.EEXIST {
+		if err == syscall.EEXIST {
 			err = nil
 		}
 		t.Assert(err, IsNil)
@@ -698,62 +694,30 @@ func (s *GoofysTest) SetUpTest(t *C) {
 	}
 }
 
-func (s *GoofysTest) getRoot(t *C) (inode *Inode) {
-	inode = s.fs.inodes[fuseops.RootInodeID]
-	t.Assert(inode, NotNil)
-	return
-}
+func (s *GoofysTest) getRoot(t *C) *Inode { t.Assert(s.fs.root, NotNil); return s.fs.root }
 
 func (s *GoofysTest) TestGetRootInode(t *C) {
 	root := s.getRoot(t)
-	t.Assert(root.ID, Equals, fuseops.InodeID(fuseops.RootInodeID))
+	t.Assert(root.StableAttr().Ino, Equals, uint64(1))
 }
 
 func (s *GoofysTest) TestGetRootAttributes(t *C) {
-	_, err := s.getRoot(t).GetAttributes()
+	_, err := testAttributes(s.getRoot(t))
 	t.Assert(err, IsNil)
 }
 
-func (s *GoofysTest) ForgetInode(t *C, inode fuseops.InodeID) {
-	err := s.fs.ForgetInode(s.ctx, &fuseops.ForgetInodeOp{Inode: inode})
-	t.Assert(err, IsNil)
-}
+// Lookup references are owned by go-fuse; lifecycle tests exercise the bridge.
 
-func (s *GoofysTest) LookUpInode(t *C, name string) (in *Inode, err error) {
+func (s *GoofysTest) LookUpInode(t *C, name string) (*Inode, error) {
 	parent := s.getRoot(t)
-
-	for {
-		idx := strings.Index(name, "/")
-		if idx == -1 {
-			break
-		}
-
-		dirName := name[0:idx]
-		name = name[idx+1:]
-
-		lookup := fuseops.LookUpInodeOp{
-			Parent: parent.ID,
-			Name:   dirName,
-		}
-
-		err = s.fs.LookUpInode(context.TODO(), &lookup)
+	for _, part := range strings.Split(name, "/") {
+		child, err := testLookup(parent, part)
 		if err != nil {
-			return
+			return nil, err
 		}
-		parent = s.fs.inodes[lookup.Entry.Child]
+		parent = child
 	}
-
-	lookup := fuseops.LookUpInodeOp{
-		Parent: parent.ID,
-		Name:   name,
-	}
-
-	err = s.fs.LookUpInode(context.TODO(), &lookup)
-	if err != nil {
-		return
-	}
-	in = s.fs.inodes[lookup.Entry.Child]
-	return
+	return parent, nil
 }
 
 func (s *GoofysTest) TestSetup(t *C) {
@@ -764,7 +728,7 @@ func (s *GoofysTest) TestLookUpInode(t *C) {
 	t.Assert(err, IsNil)
 
 	_, err = s.LookUpInode(t, "fileNotFound")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	_, err = s.LookUpInode(t, "dir1/file3")
 	t.Assert(err, IsNil)
@@ -779,21 +743,15 @@ func (s *GoofysTest) TestLookUpInode(t *C) {
 	t.Assert(err, IsNil)
 }
 
-func (s *GoofysTest) TestPanicWrapper(t *C) {
-	debug.SetTraceback("single")
-
-	fs := FusePanicLogger{s.fs}
-	err := fs.GetInodeAttributes(context.TODO(), &fuseops.GetInodeAttributesOp{
-		Inode: 1234,
-	})
-	t.Assert(err, Equals, fuse.EIO)
+func (s *GoofysTest) TestPanicHandler(t *C) {
+	t.Assert(FusePanicHandler("test panic"), Equals, syscall.EIO)
 }
 
 func (s *GoofysTest) TestGetInodeAttributes(t *C) {
 	inode, err := s.getRoot(t).LookUp("file1")
 	t.Assert(err, IsNil)
 
-	attr, err := inode.GetAttributes()
+	attr, err := testAttributes(inode)
 	t.Assert(err, IsNil)
 	t.Assert(attr.Size, Equals, uint64(len("file1")))
 }
@@ -802,17 +760,17 @@ func (s *GoofysTest) readDirFully(t *C, dh *DirHandle) (entries []DirHandleEntry
 	dh.mu.Lock()
 	defer dh.mu.Unlock()
 
-	en, err := dh.ReadDir(fuseops.DirOffset(0))
+	en, err := dh.ReadDir(uint64(0))
 	t.Assert(err, IsNil)
 	t.Assert(en, NotNil)
 	t.Assert(en.Name, Equals, ".")
 
-	en, err = dh.ReadDir(fuseops.DirOffset(1))
+	en, err = dh.ReadDir(uint64(1))
 	t.Assert(err, IsNil)
 	t.Assert(en, NotNil)
 	t.Assert(en.Name, Equals, "..")
 
-	for i := fuseops.DirOffset(2); ; i++ {
+	for i := uint64(2); ; i++ {
 		en, err = dh.ReadDir(i)
 		t.Assert(err, IsNil)
 
@@ -832,7 +790,7 @@ func namesOf(entries []DirHandleEntry) (names []string) {
 }
 
 func (s *GoofysTest) assertEntries(t *C, in *Inode, names []string) {
-	dh := in.OpenDir()
+	dh := testOpenDir(in)
 	defer dh.CloseDir()
 
 	realEntries := s.readDirFully(t, dh)
@@ -840,41 +798,32 @@ func (s *GoofysTest) assertEntries(t *C, in *Inode, names []string) {
 	t.Assert(namesOf(realEntries), DeepEquals, names)
 }
 
-func (s *GoofysTest) readDirIntoCache(t *C, inode fuseops.InodeID) {
-	openDirOp := fuseops.OpenDirOp{Inode: inode}
-	err := s.fs.OpenDir(context.TODO(), &openDirOp)
-	t.Assert(err, IsNil)
-
-	readDirOp := fuseops.ReadDirOp{
-		Inode:  inode,
-		Handle: openDirOp.Handle,
-		Dst:    make([]byte, 8*1024),
+func (s *GoofysTest) readDirIntoCache(t *C, inode *Inode) {
+	stream, code := inode.Readdir(context.Background())
+	t.Assert(code, Equals, syscall.Errno(0))
+	defer stream.Close()
+	for stream.HasNext() {
+		_, code = stream.Next()
+		t.Assert(code, Equals, syscall.Errno(0))
 	}
-
-	err = s.fs.ReadDir(context.TODO(), &readDirOp)
-	t.Assert(err, IsNil)
 }
 
 func (s *GoofysTest) TestReadDirCacheLookup(t *C) {
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 
-	s.readDirIntoCache(t, fuseops.RootInodeID)
+	s.readDirIntoCache(t, s.fs.root)
 	s.disableS3()
 
 	// should be cached so lookup should not need to talk to s3
 	entries := []string{"dir1", "dir2", "dir4", "empty_dir", "empty_dir2", "file1", "file2", "zero"}
 	for _, en := range entries {
-		err := s.fs.LookUpInode(context.TODO(), &fuseops.LookUpInodeOp{
-			Parent: fuseops.RootInodeID,
-			Name:   en,
-		})
+		_, err := testLookup(s.fs.root, en)
 		t.Assert(err, IsNil)
 	}
 }
 
 func (s *GoofysTest) TestReadDirWithExternalChanges(t *C) {
-	s.fs.flags.TypeCacheTTL = time.Second
+	s.fs.flags.AttrCacheTTL = time.Second
 
 	dir1, err := s.LookUpInode(t, "dir1")
 	t.Assert(err, IsNil)
@@ -894,7 +843,7 @@ func (s *GoofysTest) TestReadDirWithExternalChanges(t *C) {
 	s.setupBlobs(s.cloud, t, map[string]*string{"file3": nil})
 	s.removeBlob(s.cloud, t, "dir1/file3")
 
-	time.Sleep(s.fs.flags.TypeCacheTTL)
+	time.Sleep(s.fs.flags.AttrCacheTTL)
 	// newEntries = `defaultEntries` - dir1 - file1 + file3.
 	newEntries := []string{
 		"dir2", "dir4", "empty_dir", "empty_dir2",
@@ -908,7 +857,7 @@ func (s *GoofysTest) TestReadDirWithExternalChanges(t *C) {
 
 func (s *GoofysTest) TestReadDir(t *C) {
 	// test listing /
-	dh := s.getRoot(t).OpenDir()
+	dh := testOpenDir(s.getRoot(t))
 	defer dh.CloseDir()
 
 	s.assertEntries(t, s.getRoot(t), []string{"dir1", "dir2", "dir4", "empty_dir", "empty_dir2", "file1", "file2", "zero"})
@@ -931,13 +880,13 @@ func (s *GoofysTest) TestReadDir(t *C) {
 
 func (s *GoofysTest) TestReadFiles(t *C) {
 	parent := s.getRoot(t)
-	dh := parent.OpenDir()
+	dh := testOpenDir(parent)
 	defer dh.CloseDir()
 
 	var entries []*DirHandleEntry
 
 	dh.mu.Lock()
-	for i := fuseops.DirOffset(0); ; i++ {
+	for i := uint64(0); ; i++ {
 		en, err := dh.ReadDir(i)
 		t.Assert(err, IsNil)
 
@@ -950,11 +899,11 @@ func (s *GoofysTest) TestReadFiles(t *C) {
 	dh.mu.Unlock()
 
 	for _, en := range entries {
-		if en.Type == fuseutil.DT_File {
+		if en.Type == uint32(syscall.S_IFREG) {
 			in, err := parent.LookUp(en.Name)
 			t.Assert(err, IsNil)
 
-			fh, err := in.OpenFile(fuseops.OpContext{Pid: uint32(os.Getpid())})
+			fh, err := in.OpenFile(fuse.Caller{Pid: uint32(os.Getpid())})
 			t.Assert(err, IsNil)
 
 			buf := make([]byte, 4096)
@@ -978,7 +927,7 @@ func (s *GoofysTest) TestReadOffset(t *C) {
 	in, err := root.LookUp(f)
 	t.Assert(err, IsNil)
 
-	fh, err := in.OpenFile(fuseops.OpContext{Pid: uint32(os.Getpid())})
+	fh, err := in.OpenFile(fuse.Caller{Pid: uint32(os.Getpid())})
 	t.Assert(err, IsNil)
 
 	buf := make([]byte, 4096)
@@ -1002,7 +951,7 @@ func (s *GoofysTest) TestReadOffset(t *C) {
 func (s *GoofysTest) TestCreateFiles(t *C) {
 	fileName := "testCreateFile"
 
-	_, fh := s.getRoot(t).Create(fileName, fuseops.OpContext{Pid: uint32(os.Getpid())})
+	_, fh := testCreate(s.getRoot(t), fileName, fuse.Caller{Pid: uint32(os.Getpid())})
 
 	err := fh.FlushFile()
 	t.Assert(err, IsNil)
@@ -1021,7 +970,7 @@ func (s *GoofysTest) TestCreateFiles(t *C) {
 	inode, err := s.getRoot(t).LookUp(fileName)
 	t.Assert(err, IsNil)
 
-	fh, err = inode.OpenFile(fuseops.OpContext{Pid: uint32(os.Getpid())})
+	fh, err = inode.OpenFile(fuse.Caller{Pid: uint32(os.Getpid())})
 	t.Assert(err, IsNil)
 
 	err = fh.FlushFile()
@@ -1043,7 +992,7 @@ func (s *GoofysTest) TestRenameWithSpecialChar(t *C) {
 	inode, err := s.getRoot(t).LookUp(fileName)
 	t.Assert(err, IsNil)
 
-	fh, err := inode.OpenFile(fuseops.OpContext{Pid: uint32(os.Getpid())})
+	fh, err := inode.OpenFile(fuse.Caller{Pid: uint32(os.Getpid())})
 	t.Assert(err, IsNil)
 
 	err = fh.FlushFile()
@@ -1058,19 +1007,19 @@ func (s *GoofysTest) TestRenameWithSpecialChar(t *C) {
 	defer resp.Body.Close()
 
 	root := s.getRoot(t)
-	err = root.Rename(fileName, root, "foo")
+	err = testRename(root, fileName, root, "foo")
 	t.Assert(err, IsNil)
 }
 
 func (s *GoofysTest) TestUnlink(t *C) {
 	fileName := "file1"
 
-	err := s.getRoot(t).Unlink(fileName)
+	err := testUnlink(s.getRoot(t), fileName)
 	t.Assert(err, IsNil)
 
 	// make sure that it's gone from s3
 	_, err = s.cloud.GetBlob(&GetBlobInput{Key: fileName})
-	t.Assert(mapAwsError(err), Equals, fuse.ENOENT)
+	t.Assert(mapAwsError(err), Equals, syscall.ENOENT)
 }
 
 type FileHandleReader struct {
@@ -1106,27 +1055,12 @@ func (s *GoofysTest) testWriteFileAt(t *C, fileName string, offset int64, size i
 	var fh *FileHandle
 	root := s.getRoot(t)
 
-	lookup := fuseops.LookUpInodeOp{
-		Parent: root.ID,
-		Name:   fileName,
-	}
-	err := s.fs.LookUpInode(context.TODO(), &lookup)
-	if err != nil {
-		if err == fuse.ENOENT {
-			create := fuseops.CreateFileOp{
-				Parent: root.ID,
-				Name:   fileName,
-			}
-			err = s.fs.CreateFile(context.TODO(), &create)
-			t.Assert(err, IsNil)
-
-			fh = s.fs.fileHandles[create.Handle]
-		} else {
-			t.Assert(err, IsNil)
-		}
+	in, err := testLookup(root, fileName)
+	if err == syscall.ENOENT {
+		_, fh = testCreate(root, fileName, fuse.Caller{})
 	} else {
-		in := s.fs.inodes[lookup.Entry.Child]
-		fh, err = in.OpenFile(fuseops.OpContext{Pid: uint32(os.Getpid())})
+		t.Assert(err, IsNil)
+		fh, err = in.OpenFile(fuse.Caller{Pid: uint32(os.Getpid())})
 		t.Assert(err, IsNil)
 	}
 
@@ -1171,7 +1105,7 @@ func (s *GoofysTest) testWriteFileAt(t *C, fileName string, offset int64, size i
 	t.Assert(diff, Equals, -1)
 	t.Assert(fr.offset, Equals, size)
 
-	fh.Release()
+	fh.release()
 }
 
 func (s *GoofysTest) TestWriteLargeFile(t *C) {
@@ -1225,7 +1159,7 @@ func (s *GoofysTest) TestReadRandom(t *C) {
 	in, err := s.LookUpInode(t, "testLargeFile")
 	t.Assert(err, IsNil)
 
-	fh, err := in.OpenFile(fuseops.OpContext{Pid: uint32(os.Getpid())})
+	fh, err := in.OpenFile(fuse.Caller{Pid: uint32(os.Getpid())})
 	t.Assert(err, IsNil)
 	fr := &FileHandleReader{s.fs, fh, 0}
 
@@ -1246,10 +1180,10 @@ func (s *GoofysTest) TestReadRandom(t *C) {
 
 func (s *GoofysTest) TestMkDir(t *C) {
 	_, err := s.LookUpInode(t, "new_dir/file")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	dirName := "new_dir"
-	inode, err := s.getRoot(t).MkDir(dirName)
+	inode, err := testMkdir(s.getRoot(t), dirName)
 	t.Assert(err, IsNil)
 	t.Assert(*inode.FullName(), Equals, dirName)
 
@@ -1257,7 +1191,7 @@ func (s *GoofysTest) TestMkDir(t *C) {
 	t.Assert(err, IsNil)
 
 	fileName := "file"
-	_, fh := inode.Create(fileName, fuseops.OpContext{Pid: uint32(os.Getpid())})
+	_, fh := testCreate(inode, fileName, fuse.Caller{Pid: uint32(os.Getpid())})
 
 	err = fh.FlushFile()
 	t.Assert(err, IsNil)
@@ -1270,10 +1204,10 @@ func (s *GoofysTest) TestRmDir(t *C) {
 	root := s.getRoot(t)
 
 	err := root.RmDir("dir1")
-	t.Assert(err, Equals, fuse.ENOTEMPTY)
+	t.Assert(err, Equals, syscall.ENOTEMPTY)
 
 	err = root.RmDir("dir2")
-	t.Assert(err, Equals, fuse.ENOTEMPTY)
+	t.Assert(err, Equals, syscall.ENOTEMPTY)
 
 	err = root.RmDir("empty_dir")
 	t.Assert(err, IsNil)
@@ -1298,7 +1232,7 @@ func (s *GoofysTest) TestRenamePreserveMetadata(t *C) {
 	})
 	t.Assert(err, IsNil)
 
-	err = root.Rename(from, root, to)
+	err = testRename(root, from, root, to)
 	t.Assert(err, IsNil)
 
 	resp, err := s.cloud.HeadBlob(&HeadBlobInput{Key: to})
@@ -1315,7 +1249,7 @@ func (s *GoofysTest) TestRenameLarge(t *C) {
 	root := s.getRoot(t)
 
 	from, to := "large_file", "large_file2"
-	err := root.Rename(from, root, to)
+	err := testRename(root, from, root, to)
 	t.Assert(err, IsNil)
 }
 
@@ -1329,12 +1263,7 @@ func (s *GoofysTest) TestRenameToExisting(t *C) {
 	_, err = s.LookUpInode(t, "file2")
 	t.Assert(err, IsNil)
 
-	err = s.fs.Rename(context.TODO(), &fuseops.RenameOp{
-		OldParent: root.ID,
-		NewParent: root.ID,
-		OldName:   "file1",
-		NewName:   "file2",
-	})
+	err = testRename(root, "file1", root, "file2")
 	t.Assert(err, IsNil)
 
 	file1 := root.findChild("file1")
@@ -1404,7 +1333,7 @@ func (s *GoofysTest) TestBackendListPagination(t *C) {
 
 	s.setupBlobs(s.cloud, t, blobs)
 
-	dh := root.OpenDir()
+	dh := testOpenDir(root)
 	defer dh.CloseDir()
 
 	children := namesOf(s.readDirFully(t, dh))
@@ -1516,14 +1445,14 @@ func (s *GoofysTest) TestBackendListPrefix(t *C) {
 }
 
 func (s *GoofysTest) TestRenameDir(t *C) {
-	s.fs.flags.StatCacheTTL = 0
+	s.fs.flags.AttrCacheTTL = 0
 
 	root := s.getRoot(t)
 
-	err := root.Rename("empty_dir", root, "dir1")
-	t.Assert(err, Equals, fuse.ENOTEMPTY)
+	err := testRename(root, "empty_dir", root, "dir1")
+	t.Assert(err, Equals, syscall.ENOTEMPTY)
 
-	err = root.Rename("empty_dir", root, "new_dir")
+	err = testRename(root, "empty_dir", root, "new_dir")
 	t.Assert(err, IsNil)
 
 	dir2, err := s.LookUpInode(t, "dir2")
@@ -1531,86 +1460,76 @@ func (s *GoofysTest) TestRenameDir(t *C) {
 	t.Assert(dir2, NotNil)
 
 	_, err = s.LookUpInode(t, "newDir2")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
-	err = s.fs.Rename(context.TODO(), &fuseops.RenameOp{
-		OldParent: root.ID,
-		NewParent: root.ID,
-		OldName:   "dir2",
-		NewName:   "newDir2",
-	})
+	err = testRename(root, "dir2", root, "newDir2")
 	t.Assert(err, IsNil)
 
 	_, err = s.LookUpInode(t, "dir2/dir3")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	_, err = s.LookUpInode(t, "dir2/dir3/file4")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	newDir2, err := s.LookUpInode(t, "newDir2")
 	t.Assert(err, IsNil)
 	t.Assert(newDir2, NotNil)
-	t.Assert(dir2.ID, Equals, newDir2.ID)
+	t.Assert(dir2.StableAttr().Ino, Equals, newDir2.StableAttr().Ino)
 
 	old, err := s.LookUpInode(t, "newDir2/dir3/file4")
 	t.Assert(err, IsNil)
 	t.Assert(old, NotNil)
 
-	err = s.fs.Rename(context.TODO(), &fuseops.RenameOp{
-		OldParent: root.ID,
-		NewParent: root.ID,
-		OldName:   "newDir2",
-		NewName:   "new_dir3",
-	})
+	err = testRename(root, "newDir2", root, "new_dir3")
 	t.Assert(err, IsNil)
 
 	new, err := s.LookUpInode(t, "new_dir3/dir3/file4")
 	t.Assert(err, IsNil)
 	t.Assert(new, NotNil)
-	t.Assert(old.ID, Equals, new.ID)
+	t.Assert(old.StableAttr().Ino, Equals, new.StableAttr().Ino)
 
 	_, err = s.LookUpInode(t, "newDir2/dir3")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	_, err = s.LookUpInode(t, "newDir2/dir3/file4")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 }
 
 func (s *GoofysTest) TestRename(t *C) {
 	root := s.getRoot(t)
 
 	from, to := "empty_dir", "file1"
-	err := root.Rename(from, root, to)
-	t.Assert(err, Equals, fuse.ENOTDIR)
+	err := testRename(root, from, root, to)
+	t.Assert(err, Equals, syscall.ENOTDIR)
 
 	from, to = "file1", "empty_dir"
-	err = root.Rename(from, root, to)
+	err = testRename(root, from, root, to)
 	t.Assert(err, Equals, syscall.EISDIR)
 
 	from, to = "file1", "new_file"
-	err = root.Rename(from, root, to)
+	err = testRename(root, from, root, to)
 	t.Assert(err, IsNil)
 
 	_, err = s.cloud.HeadBlob(&HeadBlobInput{Key: to})
 	t.Assert(err, IsNil)
 
 	_, err = s.cloud.HeadBlob(&HeadBlobInput{Key: from})
-	t.Assert(mapAwsError(err), Equals, fuse.ENOENT)
+	t.Assert(mapAwsError(err), Equals, syscall.ENOENT)
 
 	from, to = "file3", "new_file2"
 	dir, _ := s.LookUpInode(t, "dir1")
-	err = dir.Rename(from, root, to)
+	err = testRename(dir, from, root, to)
 	t.Assert(err, IsNil)
 
 	_, err = s.cloud.HeadBlob(&HeadBlobInput{Key: to})
 	t.Assert(err, IsNil)
 
 	_, err = s.cloud.HeadBlob(&HeadBlobInput{Key: from})
-	t.Assert(mapAwsError(err), Equals, fuse.ENOENT)
+	t.Assert(mapAwsError(err), Equals, syscall.ENOENT)
 
 	from, to = "no_such_file", "new_file"
-	err = root.Rename(from, root, to)
-	t.Assert(err, Equals, fuse.ENOENT)
+	err = testRename(root, from, root, to)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	if s3, ok := s.cloud.Delegate().(*S3Backend); ok {
 		if !hasEnv("GCS") {
@@ -1622,40 +1541,13 @@ func (s *GoofysTest) TestRename(t *C) {
 	}
 }
 
-func (s *GoofysTest) TestConcurrentRefDeref(t *C) {
-	root := s.getRoot(t)
-	ctx := context.TODO()
-	lookupOp := fuseops.LookUpInodeOp{
-		Parent: root.ID,
-		Name:   "file1",
-	}
-
+func (s *GoofysTest) TestConcurrentLookup(t *C) {
+	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
-		err := s.fs.LookUpInode(ctx, &lookupOp)
-		t.Assert(err, IsNil)
-
-		var wg sync.WaitGroup
-
-		wg.Add(2)
-		go func() {
-			// we want to yield to the forget goroutine so that it's run first
-			// to trigger this bug
-			if i%2 == 0 {
-				runtime.Gosched()
-			}
-			s.fs.LookUpInode(ctx, &lookupOp)
-			wg.Done()
-		}()
-		go func() {
-			s.fs.ForgetInode(ctx, &fuseops.ForgetInodeOp{
-				Inode: lookupOp.Entry.Child,
-				N:     1,
-			})
-			wg.Done()
-		}()
-
-		wg.Wait()
+		wg.Add(1)
+		go func() { defer wg.Done(); _, err := testLookup(s.fs.root, "file1"); t.Assert(err, IsNil) }()
 	}
+	wg.Wait()
 }
 
 func hasEnv(env string) bool {
@@ -1673,30 +1565,16 @@ func isCatfs() bool {
 }
 
 func (s *GoofysTest) mount(t *C, mountPoint string) {
+	if hasEnv("GOOFYS_SKIP_FUSE_TESTS") {
+		t.Skip("mounted FUSE tests explicitly disabled")
+	}
 	err := os.MkdirAll(mountPoint, 0700)
 	t.Assert(err, IsNil)
 
-	server := fuseutil.NewFileSystemServer(s.fs)
-
 	if isCatfs() {
-		s.fs.flags.MountOptions = make(map[string]string)
-		s.fs.flags.MountOptions["allow_other"] = ""
+		s.fs.flags.MountOptions = map[string]string{"allow_other": ""}
 	}
-
-	// Mount the file system.
-	mountCfg := &fuse.MountConfig{
-		FSName:                  s.fs.bucket,
-		Subtype:                 "goofys",
-		Options:                 s.fs.flags.MountOptions,
-		ErrorLogger:             GetStdLogger(NewLogger("fuse"), logrus.ErrorLevel),
-		DisableWritebackCaching: true,
-		EnableAsyncDIO:          s.fs.flags.EnableAsyncDIO,
-		EnableAsyncReads:        s.fs.flags.EnableAsyncReads,
-		EnableReaddirplus:       s.fs.flags.EnableReaddirplus,
-	}
-	mountCfg.DebugLogger = GetStdLogger(fuseLog, logrus.DebugLevel)
-
-	_, err = fuse.Mount(mountPoint, server, mountCfg)
+	_, err = s.fs.MountServer(mountPoint)
 	t.Assert(err, IsNil)
 
 	if isCatfs() {
@@ -1736,7 +1614,7 @@ func (s *GoofysTest) mount(t *C, mountPoint string) {
 func (s *GoofysTest) umount(t *C, mountPoint string) {
 	var err error
 	for i := 0; i < 10; i++ {
-		err = fuse.Unmount(mountPoint)
+		err = TryUnmount(mountPoint)
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 		} else {
@@ -1788,8 +1666,13 @@ func (s *GoofysTest) runFuseTest(t *C, mountPoint string, umount bool, cmdArgs .
 		defer os.Chdir(oldCwd)
 	}
 
+	var output bytes.Buffer
+	if cmd.Stdout == nil {
+		cmd.Stdout = &output
+		cmd.Stderr = &output
+	}
 	err := cmd.Run()
-	t.Assert(err, IsNil)
+	t.Assert(err, IsNil, Commentf("subprocess output:\n%s", output.String()))
 }
 
 func (s *GoofysTest) TestFuse(t *C) {
@@ -1806,7 +1689,7 @@ func (s *GoofysTest) TestFuseReaddirplus(t *C) {
 }
 
 func (s *GoofysTest) TestFuseWithTTL(t *C) {
-	s.fs.flags.StatCacheTTL = 60 * 1000 * 1000 * 1000
+	s.fs.flags.AttrCacheTTL = 60 * 1000 * 1000 * 1000
 	mountPoint := "/tmp/mnt" + s.fs.bucket
 
 	s.runFuseTest(t, mountPoint, true, "../test/fuse-test.sh", mountPoint)
@@ -1838,11 +1721,11 @@ func (s *GoofysTest) testExplicitDir(t *C) {
 	t.Assert(err, IsNil)
 
 	_, err = s.LookUpInode(t, "fileNotFound")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	// dir1/ doesn't exist so we shouldn't be able to see it
 	_, err = s.LookUpInode(t, "dir1/file3")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	_, err = s.LookUpInode(t, "dir4/file5")
 	t.Assert(err, IsNil)
@@ -1852,37 +1735,32 @@ func (s *GoofysTest) testExplicitDir(t *C) {
 }
 
 // func (s *GoofysTest) TestBenchLs(t *C) {
-// 	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-// 	s.fs.flags.StatCacheTTL = 1 * time.Minute
+// 	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 // 	mountPoint := "/tmp/mnt" + s.fs.bucket
 // 	s.setUpTestTimeout(t, 20*time.Minute)
 // 	s.runFuseTest(t, mountPoint, false, "../bench/bench.sh", "cat", mountPoint, "ls")
 // }
 
 // func (s *GoofysTest) TestBenchCreate(t *C) {
-// 	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-// 	s.fs.flags.StatCacheTTL = 1 * time.Minute
+// 	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 // 	mountPoint := "/tmp/mnt" + s.fs.bucket
 // 	s.runFuseTest(t, mountPoint, false, "../bench/bench.sh", "cat", mountPoint, "create")
 // }
 
 // func (s *GoofysTest) TestBenchCreateParallel(t *C) {
-// 	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-// 	s.fs.flags.StatCacheTTL = 1 * time.Minute
+// 	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 // 	mountPoint := "/tmp/mnt" + s.fs.bucket
 // 	s.runFuseTest(t, mountPoint, false, "../bench/bench.sh", "cat", mountPoint, "create_parallel")
 // }
 
 // func (s *GoofysTest) TestBenchIO(t *C) {
-// 	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-// 	s.fs.flags.StatCacheTTL = 1 * time.Minute
+// 	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 // 	mountPoint := "/tmp/mnt" + s.fs.bucket
 // 	s.runFuseTest(t, mountPoint, false, "../bench/bench.sh", "cat", mountPoint, "io")
 // }
 
 // func (s *GoofysTest) TestBenchFindTree(t *C) {
-// 	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-// 	s.fs.flags.StatCacheTTL = 1 * time.Minute
+// 	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 // 	mountPoint := "/tmp/mnt" + s.fs.bucket
 
 // 	s.runFuseTest(t, mountPoint, false, "../bench/bench.sh", "cat", mountPoint, "find")
@@ -1897,22 +1775,12 @@ func (s *GoofysTest) testExplicitDir(t *C) {
 // }
 
 func (s *GoofysTest) TestChmod(t *C) {
-	root := s.getRoot(t)
-
-	lookupOp := fuseops.LookUpInodeOp{
-		Parent: root.ID,
-		Name:   "file1",
-	}
-
-	err := s.fs.LookUpInode(context.TODO(), &lookupOp)
+	child, err := testLookup(s.fs.root, "file1")
 	t.Assert(err, IsNil)
-
-	targetMode := os.FileMode(0777)
-	setOp := fuseops.SetInodeAttributesOp{Inode: lookupOp.Entry.Child, Mode: &targetMode}
-
-	err = s.fs.SetInodeAttributes(s.ctx, &setOp)
-	t.Assert(err, IsNil)
-	t.Assert(setOp.Attributes, NotNil)
+	var out fuse.AttrOut
+	code := child.Setattr(s.ctx, nil, &fuse.SetAttrIn{}, &out)
+	t.Assert(code, Equals, syscall.Errno(0))
+	t.Assert(out.Mode&0777, Equals, uint32(s.fs.flags.FileMode.Perm()))
 }
 
 func (s *GoofysTest) TestIssue64(t *C) {
@@ -1930,7 +1798,7 @@ func (s *GoofysTest) TestIssue64(t *C) {
 }
 
 func (s *GoofysTest) TestIssue69Fuse(t *C) {
-	s.fs.flags.StatCacheTTL = 0
+	s.fs.flags.AttrCacheTTL = 0
 
 	mountPoint := "/tmp/mnt" + s.fs.bucket
 
@@ -1997,14 +1865,14 @@ func (s *GoofysTest) TestPutMimeType(t *C) {
 	t.Assert(err, IsNil)
 	t.Assert(*resp.ContentType, Equals, "image/jpeg")
 
-	err = root.Rename(jpg, root, file)
+	err = testRename(root, jpg, root, file)
 	t.Assert(err, IsNil)
 
 	resp, err = s.cloud.HeadBlob(&HeadBlobInput{Key: file})
 	t.Assert(err, IsNil)
 	t.Assert(*resp.ContentType, Equals, "image/jpeg")
 
-	err = root.Rename(file, root, jpg2)
+	err = testRename(root, file, root, jpg2)
 	t.Assert(err, IsNil)
 
 	resp, err = s.cloud.HeadBlob(&HeadBlobInput{Key: jpg2})
@@ -2030,39 +1898,16 @@ func (s *GoofysTest) TestFuseWithPrefix(t *C) {
 
 func (s *GoofysTest) TestRenameCache(t *C) {
 	root := s.getRoot(t)
-	s.fs.flags.StatCacheTTL = 60 * 1000 * 1000 * 1000
-	ctx := context.TODO()
-	lookupOp1 := fuseops.LookUpInodeOp{
-		Parent: root.ID,
-		Name:   "file1",
-	}
-
-	lookupOp2 := lookupOp1
-	lookupOp2.Name = "newfile"
-
-	err := s.fs.LookUpInode(ctx, &lookupOp1)
+	s.fs.flags.AttrCacheTTL = time.Minute
+	_, err := testLookup(root, "file1")
 	t.Assert(err, IsNil)
-
-	err = s.fs.LookUpInode(ctx, &lookupOp2)
-	t.Assert(err, Equals, fuse.ENOENT)
-
-	renameOp := fuseops.RenameOp{
-		OldParent: root.ID,
-		NewParent: root.ID,
-		OldName:   "file1",
-		NewName:   "newfile",
-	}
-
-	err = s.fs.Rename(ctx, &renameOp)
+	_, err = testLookup(root, "newfile")
+	t.Assert(err, Equals, syscall.ENOENT)
+	err = testRename(root, "file1", root, "newfile")
 	t.Assert(err, IsNil)
-
-	lookupOp1.Entry = fuseops.ChildInodeEntry{}
-	lookupOp2.Entry = fuseops.ChildInodeEntry{}
-
-	err = s.fs.LookUpInode(ctx, &lookupOp1)
-	t.Assert(err, Equals, fuse.ENOENT)
-
-	err = s.fs.LookUpInode(ctx, &lookupOp2)
+	_, err = testLookup(root, "file1")
+	t.Assert(err, Equals, syscall.ENOENT)
+	_, err = testLookup(root, "newfile")
 	t.Assert(err, IsNil)
 }
 
@@ -2100,7 +1945,7 @@ func (s *GoofysTest) anonymous(t *C) {
 
 func (s *GoofysTest) disableS3() {
 	time.Sleep(1 * time.Second) // wait for any background goroutines to finish
-	dir := s.fs.inodes[fuseops.RootInodeID].dir
+	dir := s.fs.root.dir
 	dir.cloud = StorageBackendInitError{
 		fmt.Errorf("cloud disabled"),
 		*dir.cloud.Capabilities(),
@@ -2109,42 +1954,20 @@ func (s *GoofysTest) disableS3() {
 
 func (s *GoofysTest) TestWriteAnonymous(t *C) {
 	s.anonymous(t)
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-
-	fileName := "test"
-
-	createOp := fuseops.CreateFileOp{
-		Parent: s.getRoot(t).ID,
-		Name:   fileName,
-	}
-
-	err := s.fs.CreateFile(s.ctx, &createOp)
-	t.Assert(err, IsNil)
-
-	err = s.fs.FlushFile(s.ctx, &fuseops.FlushFileOp{
-		Handle: createOp.Handle,
-		Inode:  createOp.Entry.Child,
-	})
-	t.Assert(err, Equals, syscall.EACCES)
-
-	err = s.fs.ReleaseFileHandle(s.ctx, &fuseops.ReleaseFileHandleOp{Handle: createOp.Handle})
-	t.Assert(err, IsNil)
-
-	err = s.fs.LookUpInode(s.ctx, &fuseops.LookUpInodeOp{
-		Parent: s.getRoot(t).ID,
-		Name:   fileName,
-	})
-	t.Assert(err, Equals, fuse.ENOENT)
-	// BUG! the file shouldn't exist, see test below for comment,
-	// this behaves as expected only because we are bypassing
-	// linux vfs in this test
+	s.fs.flags.AttrCacheTTL = time.Minute
+	file, fh := testCreate(s.fs.root, "test", fuse.Caller{})
+	t.Assert(file, NotNil)
+	code := fh.Flush(context.Background())
+	t.Assert(code, Equals, syscall.EACCES)
+	code = fh.Release(context.Background())
+	t.Assert(code, Equals, syscall.Errno(0))
+	_, err := testLookup(s.fs.root, "test")
+	t.Assert(err, Equals, syscall.ENOENT)
 }
 
 func (s *GoofysTest) TestWriteAnonymousFuse(t *C) {
 	s.anonymous(t)
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 
 	mountPoint := "/tmp/mnt" + s.fs.bucket
 
@@ -2163,13 +1986,13 @@ func (s *GoofysTest) TestWriteAnonymousFuse(t *C) {
 	// see comment in Goofys.FlushFile
 	// pathErr, ok = err.(*os.PathError)
 	// t.Assert(ok, Equals, true)
-	// t.Assert(pathErr.Err, Equals, fuse.ENOENT)
+	// t.Assert(pathErr.Err, Equals, syscall.ENOENT)
 
 	_, err = os.ReadFile(mountPoint + "/test")
 	t.Assert(err, NotNil)
 	pathErr, ok = err.(*os.PathError)
 	t.Assert(ok, Equals, true)
-	t.Assert(pathErr.Err, Equals, fuse.ENOENT)
+	t.Assert(pathErr.Err, Equals, syscall.ENOENT)
 
 	// reading the file and getting ENOENT causes the kernel to
 	// invalidate the entry, failing at open is not sufficient, we
@@ -2179,7 +2002,7 @@ func (s *GoofysTest) TestWriteAnonymousFuse(t *C) {
 	t.Assert(err, NotNil)
 	pathErr, ok = err.(*os.PathError)
 	t.Assert(ok, Equals, true)
-	t.Assert(pathErr.Err, Equals, fuse.ENOENT)
+	t.Assert(pathErr.Err, Equals, syscall.ENOENT)
 }
 
 func (s *GoofysTest) TestWriteSyncWriteFuse(t *C) {
@@ -2238,7 +2061,7 @@ func (s *GoofysTest) TestIssue156(t *C) {
 //	dir, err := s.LookUpInode(t, "dir1")
 //	t.Assert(err, IsNil)
 //
-//	err = dir.Rename("l├â┬╢r 006.jpg", dir, "myfile.jpg")
+//	err = testRename(dir, "l├â┬╢r 006.jpg", dir, "myfile.jpg")
 //	t.Assert(err, IsNil)
 //
 //	resp, _ := s.cloud.HeadBlob(&HeadBlobInput{Key: "dir1/myfile.jpg"})
@@ -2294,19 +2117,10 @@ func (s *GoofysTest) TestXAttrGet(t *C) {
 	}
 
 	// list dir1 to populate file3 in cache, then get file3's xattr
-	lookup := fuseops.LookUpInodeOp{
-		Parent: fuseops.RootInodeID,
-		Name:   "dir1",
-	}
-	err = s.fs.LookUpInode(context.TODO(), &lookup)
+	s.readDirIntoCache(t, dir1)
+	file3, err := testLookup(dir1, "file3")
 	t.Assert(err, IsNil)
-
-	s.readDirIntoCache(t, lookup.Entry.Child)
-
-	dir1 = s.fs.inodes[lookup.Entry.Child]
-	file3 := dir1.findChild("file3")
 	t.Assert(file3, NotNil)
-	t.Assert(file3.userMetadata, IsNil)
 
 	if checkETag {
 		value, err = file3.GetXattr("s3.etag")
@@ -2432,9 +2246,8 @@ func (s *GoofysTest) TestXAttrGetCached(t *C) {
 
 	xattrPrefix := s.cloud.Capabilities().Name + "."
 
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-	s.readDirIntoCache(t, fuseops.RootInodeID)
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
+	s.readDirIntoCache(t, s.fs.root)
 	s.disableS3()
 
 	in, err := s.LookUpInode(t, "file1")
@@ -2452,7 +2265,7 @@ func (s *GoofysTest) TestXAttrCopied(t *C) {
 
 	root := s.getRoot(t)
 
-	err := root.Rename("file1", root, "file0")
+	err := testRename(root, "file1", root, "file0")
 	t.Assert(err, IsNil)
 
 	in, err := s.LookUpInode(t, "file0")
@@ -2663,7 +2476,7 @@ func (s *GoofysTest) TestCreateRenameBeforeCloseFuse(t *C) {
 	t.Assert(err, NotNil)
 	pathErr, ok := err.(*os.PathError)
 	t.Assert(ok, Equals, true)
-	t.Assert(pathErr.Err, Equals, fuse.ENOENT)
+	t.Assert(pathErr.Err, Equals, syscall.ENOENT)
 
 	content, err := os.ReadFile(to)
 	t.Assert(err, IsNil)
@@ -2705,63 +2518,18 @@ func (s *GoofysTest) TestRenameBeforeCloseFuse(t *C) {
 	t.Assert(err, NotNil)
 	pathErr, ok := err.(*os.PathError)
 	t.Assert(ok, Equals, true)
-	t.Assert(pathErr.Err, Equals, fuse.ENOENT)
+	t.Assert(pathErr.Err, Equals, syscall.ENOENT)
 
 	content, err := os.ReadFile(to)
 	t.Assert(err, IsNil)
 	t.Assert(string(content), Equals, "hello world")
 }
 
-func (s *GoofysTest) TestInodeInsert(t *C) {
-	root := s.getRoot(t)
-
-	in := NewInode(s.fs, root, aws.String("2"))
-	in.Attributes = InodeAttributes{}
-	root.insertChild(in)
-	t.Assert(*root.dir.Children[2].Name, Equals, "2")
-
-	in = NewInode(s.fs, root, aws.String("1"))
-	in.Attributes = InodeAttributes{}
-	root.insertChild(in)
-	t.Assert(*root.dir.Children[2].Name, Equals, "1")
-	t.Assert(*root.dir.Children[3].Name, Equals, "2")
-
-	in = NewInode(s.fs, root, aws.String("4"))
-	in.Attributes = InodeAttributes{}
-	root.insertChild(in)
-	t.Assert(*root.dir.Children[2].Name, Equals, "1")
-	t.Assert(*root.dir.Children[3].Name, Equals, "2")
-	t.Assert(*root.dir.Children[4].Name, Equals, "4")
-
-	inode := root.findChild("1")
-	t.Assert(inode, NotNil)
-	t.Assert(*inode.Name, Equals, "1")
-
-	inode = root.findChild("2")
-	t.Assert(inode, NotNil)
-	t.Assert(*inode.Name, Equals, "2")
-
-	inode = root.findChild("4")
-	t.Assert(inode, NotNil)
-	t.Assert(*inode.Name, Equals, "4")
-
-	inode = root.findChild("0")
-	t.Assert(inode, IsNil)
-
-	inode = root.findChild("3")
-	t.Assert(inode, IsNil)
-
-	root.removeChild(root.dir.Children[3])
-	root.removeChild(root.dir.Children[2])
-	root.removeChild(root.dir.Children[2])
-	t.Assert(len(root.dir.Children), Equals, 2)
-}
-
 //func (s *GoofysTest) TestReadDirSlurpHeuristic(t *C) {
 //	if _, ok := s.cloud.Delegate().(*S3Backend); !ok {
 //		t.Skip("only for S3")
 //	}
-//	s.fs.flags.TypeCacheTTL = 1 * time.Minute
+//	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 //
 //	s.setupBlobs(s.cloud, t, map[string]*string{"dir2isafile": nil})
 //
@@ -2773,19 +2541,19 @@ func (s *GoofysTest) TestInodeInsert(t *C) {
 //
 //	dir1, err := s.LookUpInode(t, "dir1")
 //	t.Assert(err, IsNil)
-//	dh1 := dir1.OpenDir()
+//	dh1 := testOpenDir(dir1)
 //	defer dh1.CloseDir()
 //	score := root.seqOpenDirScore
 //
 //	dir2, err := s.LookUpInode(t, "dir2")
 //	t.Assert(err, IsNil)
-//	dh2 := dir2.OpenDir()
+//	dh2 := testOpenDir(dir2)
 //	defer dh2.CloseDir()
 //	t.Assert(root.seqOpenDirScore, Equals, score+1)
 //
 //	dir3, err := s.LookUpInode(t, "dir4")
 //	t.Assert(err, IsNil)
-//	dh3 := dir3.OpenDir()
+//	dh3 := testOpenDir(dir3)
 //	defer dh3.CloseDir()
 //	t.Assert(root.seqOpenDirScore, Equals, score+2)
 //}
@@ -2794,15 +2562,14 @@ func (s *GoofysTest) TestInodeInsert(t *C) {
 //	if _, ok := s.cloud.Delegate().(*S3Backend); !ok {
 //		t.Skip("only for S3")
 //	}
-//	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-//	s.fs.flags.StatCacheTTL = 1 * time.Minute
+//	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 //
 //	s.getRoot(t).dir.seqOpenDirScore = 2
 //	in, err := s.LookUpInode(t, "dir2")
 //	t.Assert(err, IsNil)
 //	t.Assert(s.getRoot(t).dir.seqOpenDirScore, Equals, uint8(2))
 //
-//	s.readDirIntoCache(t, in.ID)
+//	s.readDirIntoCache(t, in)
 //	// should have incremented the score
 //	t.Assert(s.getRoot(t).dir.seqOpenDirScore, Equals, uint8(3))
 //
@@ -2816,14 +2583,12 @@ func (s *GoofysTest) TestInodeInsert(t *C) {
 //}
 
 func (s *GoofysTest) TestReadDirCached(t *C) {
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 
-	s.getRoot(t).dir.seqOpenDirScore = 2
-	s.readDirIntoCache(t, fuseops.RootInodeID)
+	s.readDirIntoCache(t, s.fs.root)
 	s.disableS3()
 
-	dh := s.getRoot(t).OpenDir()
+	dh := testOpenDir(s.getRoot(t))
 
 	entries := s.readDirFully(t, dh)
 	dirs := make([]string, 0)
@@ -2831,7 +2596,7 @@ func (s *GoofysTest) TestReadDirCached(t *C) {
 	noMoreDir := false
 
 	for _, en := range entries {
-		if en.Type == fuseutil.DT_Directory {
+		if en.Type == uint32(syscall.S_IFDIR) {
 			t.Assert(noMoreDir, Equals, false)
 			dirs = append(dirs, en.Name)
 		} else {
@@ -2845,23 +2610,18 @@ func (s *GoofysTest) TestReadDirCached(t *C) {
 }
 
 func (s *GoofysTest) TestReadDirLookUp(t *C) {
-	s.getRoot(t).dir.seqOpenDirScore = 2
 
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			s.readDirIntoCache(t, fuseops.RootInodeID)
+			s.readDirIntoCache(t, s.fs.root)
 		}()
 		go func() {
 			defer wg.Done()
 
-			lookup := fuseops.LookUpInodeOp{
-				Parent: fuseops.RootInodeID,
-				Name:   "file1",
-			}
-			err := s.fs.LookUpInode(context.TODO(), &lookup)
+			_, err := testLookup(s.fs.root, "file1")
 			t.Assert(err, IsNil)
 		}()
 	}
@@ -2934,12 +2694,12 @@ func (s *GoofysTest) TestWriteSeekWriteFuse(t *C) {
 func (s *GoofysTest) TestDirMtimeCreate(t *C) {
 	root := s.getRoot(t)
 
-	attr, _ := root.GetAttributes()
+	attr, _ := testAttributes(root)
 	m1 := attr.Mtime
 	time.Sleep(time.Second)
 
-	_, _ = root.Create("foo", fuseops.OpContext{Pid: uint32(os.Getpid())})
-	attr2, _ := root.GetAttributes()
+	_, _ = testCreate(root, "foo", fuse.Caller{Pid: uint32(os.Getpid())})
+	attr2, _ := testAttributes(root)
 	m2 := attr2.Mtime
 
 	t.Assert(m1.Before(m2), Equals, true)
@@ -2948,7 +2708,7 @@ func (s *GoofysTest) TestDirMtimeCreate(t *C) {
 func (s *GoofysTest) TestDirMtimeLs(t *C) {
 	root := s.getRoot(t)
 
-	attr, _ := root.GetAttributes()
+	attr, _ := testAttributes(root)
 	m1 := attr.Mtime
 	time.Sleep(3 * time.Second)
 
@@ -2960,9 +2720,9 @@ func (s *GoofysTest) TestDirMtimeLs(t *C) {
 	_, err := s.cloud.PutBlob(params)
 	t.Assert(err, IsNil)
 
-	s.readDirIntoCache(t, fuseops.RootInodeID)
+	s.readDirIntoCache(t, s.fs.root)
 
-	attr2, _ := root.GetAttributes()
+	attr2, _ := testAttributes(root)
 	m2 := attr2.Mtime
 
 	t.Assert(m1.Before(m2), Equals, true)
@@ -2994,14 +2754,13 @@ func (s *GoofysTest) TestRead403(t *C) {
 		t.Skip("only for S3")
 	}
 
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 
 	// cache the inode first so we don't get 403 when we lookup
 	in, err := s.LookUpInode(t, "file1")
 	t.Assert(err, IsNil)
 
-	fh, err := in.OpenFile(fuseops.OpContext{Pid: uint32(os.Getpid())})
+	fh, err := in.OpenFile(fuse.Caller{Pid: uint32(os.Getpid())})
 	t.Assert(err, IsNil)
 
 	s3.awsConfig.Credentials = credentials.AnonymousCredentials
@@ -3023,8 +2782,7 @@ func (s *GoofysTest) TestRead403(t *C) {
 
 func (s *GoofysTest) TestRmdirWithDiropen(t *C) {
 	mountPoint := "/tmp/mnt" + s.fs.bucket
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 
 	s.mount(t, mountPoint)
 	defer s.umount(t, mountPoint)
@@ -3096,8 +2854,7 @@ func (s *GoofysTest) TestRmdirWithDiropen(t *C) {
 }
 
 func (s *GoofysTest) TestDirMTime(t *C) {
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 	// enable cheap to ensure GET dir/ will come back before LIST dir/
 	s.fs.flags.Cheap = true
 
@@ -3114,25 +2871,25 @@ func (s *GoofysTest) TestDirMTime(t *C) {
 	dir1, err := s.LookUpInode(t, "dir1")
 	t.Assert(err, IsNil)
 
-	attr1, _ := dir1.GetAttributes()
+	attr1, _ := testAttributes(dir1)
 	m1 := attr1.Mtime
 	if !s.cloud.Capabilities().DirBlob {
 		// dir1 doesn't have a dir blob, so should take root's mtime
-		t.Assert(m1, Equals, root.Attributes.Mtime)
+		t.Assert(m1.Equal(root.Attributes.Mtime), Equals, true)
 	}
 
 	time.Sleep(2 * time.Second)
 
-	dir2, err := dir1.MkDir("dir2")
+	dir2, err := testMkdir(dir1, "dir2")
 	t.Assert(err, IsNil)
 
-	attr2, _ := dir2.GetAttributes()
+	attr2, _ := testAttributes(dir2)
 	m2 := attr2.Mtime
 	t.Assert(m1.Add(2*time.Second).Before(m2), Equals, true)
 
 	// dir1 didn't have an explicit mtime, so it should update now
 	// that we did a mkdir inside it
-	attr1, _ = dir1.GetAttributes()
+	attr1, _ = testAttributes(dir1)
 	m1 = attr1.Mtime
 	t.Assert(m1, Equals, m2)
 
@@ -3142,7 +2899,7 @@ func (s *GoofysTest) TestDirMTime(t *C) {
 
 	// the new time comes from S3 which only has seconds
 	// granularity
-	attr2, _ = dir2.GetAttributes()
+	attr2, _ = testAttributes(dir2)
 	t.Assert(m2, Not(Equals), attr2.Mtime)
 	t.Assert(initTime.Add(time.Second).Before(attr2.Mtime), Equals, true)
 
@@ -3150,7 +2907,7 @@ func (s *GoofysTest) TestDirMTime(t *C) {
 	dir2, err = s.LookUpInode(t, "dir2")
 	t.Assert(err, IsNil)
 
-	attr2, _ = dir2.GetAttributes()
+	attr2, _ = testAttributes(dir2)
 	m2 = attr2.Mtime
 
 	// this fails because we are listing dir/, which means we
@@ -3158,11 +2915,11 @@ func (s *GoofysTest) TestDirMTime(t *C) {
 	// as common prefix), so we can't get dir3's mtime
 	if false {
 		// dir2/dir3/ exists and has mtime
-		s.readDirIntoCache(t, dir2.ID)
+		s.readDirIntoCache(t, dir2)
 		dir3, err := s.LookUpInode(t, "dir2/dir3")
 		t.Assert(err, IsNil)
 
-		attr3, _ := dir3.GetAttributes()
+		attr3, _ := testAttributes(dir3)
 		// setupDefaultEnv is before mounting
 		t.Assert(attr3.Mtime.Before(m2), Equals, true)
 	}
@@ -3177,12 +2934,12 @@ func (s *GoofysTest) TestDirMTime(t *C) {
 	_, err = s.cloud.PutBlob(params)
 	t.Assert(err, IsNil)
 
-	s.readDirIntoCache(t, dir2.ID)
+	s.readDirIntoCache(t, dir2)
 
 	newfile, err := dir2.LookUp("newfile")
 	t.Assert(err, IsNil)
 
-	attr2New, _ := dir2.GetAttributes()
+	attr2New, _ := testAttributes(dir2)
 	// mtime should reflect that of the latest object
 	// GCS can return nano second resolution so truncate to second for compare
 	t.Assert(attr2New.Mtime.Unix(), Equals, newfile.Attributes.Mtime.Unix())
@@ -3199,15 +2956,15 @@ func (s *GoofysTest) TestDirMTimeNoTTL(t *C) {
 	dir2, err := s.LookUpInode(t, "dir2")
 	t.Assert(err, IsNil)
 
-	attr2, _ := dir2.GetAttributes()
+	attr2, _ := testAttributes(dir2)
 	m2 := attr2.Mtime
 
 	// dir2/dir3/ exists and has mtime
-	s.readDirIntoCache(t, dir2.ID)
+	s.readDirIntoCache(t, dir2)
 	dir3, err := s.LookUpInode(t, "dir2/dir3")
 	t.Assert(err, IsNil)
 
-	attr3, _ := dir3.GetAttributes()
+	attr3, _ := testAttributes(dir3)
 	// setupDefaultEnv is before mounting but we can't really
 	// compare the time here since dir3 is s3 server time and dir2
 	// is local time
@@ -3216,12 +2973,12 @@ func (s *GoofysTest) TestDirMTimeNoTTL(t *C) {
 
 func (s *GoofysTest) TestIssue326(t *C) {
 	root := s.getRoot(t)
-	_, err := root.MkDir("folder@name.something")
+	_, err := testMkdir(root, "folder@name.something")
 	t.Assert(err, IsNil)
-	_, err = root.MkDir("folder#1#")
+	_, err = testMkdir(root, "folder#1#")
 	t.Assert(err, IsNil)
 
-	s.readDirIntoCache(t, root.ID)
+	s.readDirIntoCache(t, root)
 	s.assertEntries(t, root, []string{"dir1", "dir2", "dir4", "empty_dir", "empty_dir2",
 		"file1", "file2", "folder#1#", "folder@name.something", "zero"})
 }
@@ -3248,8 +3005,7 @@ func (s *GoofysTest) TestIssue326(t *C) {
 //		t.Assert(err, IsNil)
 //	}
 //
-//	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-//	s.fs.flags.StatCacheTTL = 1 * time.Minute
+//	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 //
 //	in, err := s.LookUpInode(t, prefix[0:len(prefix)-1])
 //	t.Assert(err, IsNil)
@@ -3257,7 +3013,7 @@ func (s *GoofysTest) TestIssue326(t *C) {
 //
 //	root := s.getRoot(t)
 //	root.dir.seqOpenDirScore = 2
-//	s.readDirIntoCache(t, in.ID)
+//	s.readDirIntoCache(t, in)
 //
 //	// should have slurped these
 //	in = in.findChild("fileAndDir")
@@ -3383,7 +3139,7 @@ func (s *GoofysTest) TestReadDirLarge(t *C) {
 
 	s.setupBlobs(s.cloud, t, blobs)
 
-	dh := root.OpenDir()
+	dh := testOpenDir(root)
 	defer dh.CloseDir()
 
 	children := namesOf(s.readDirFully(t, dh))
@@ -3460,9 +3216,9 @@ func (s *GoofysTest) TestVFS(t *C) {
 
 	// the mount would shadow dir4/file5
 	_, err = in.LookUp("file5")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
-	_, fh := in.Create("testfile", fuseops.OpContext{Pid: uint32(os.Getpid())})
+	_, fh := testCreate(in, "testfile", fuse.Caller{Pid: uint32(os.Getpid())})
 	err = fh.FlushFile()
 	t.Assert(err, IsNil)
 
@@ -3470,10 +3226,10 @@ func (s *GoofysTest) TestVFS(t *C) {
 	t.Assert(err, IsNil)
 	defer resp.Body.Close()
 
-	err = s.getRoot(t).Rename("file1", in, "file2")
+	err = testRename(s.getRoot(t), "file1", in, "file2")
 	t.Assert(err, Equals, syscall.EINVAL)
 
-	_, err = in.MkDir("subdir")
+	_, err = testMkdir(in, "subdir")
 	t.Assert(err, IsNil)
 
 	subdirKey := "cloud2Prefix/subdir"
@@ -3497,7 +3253,7 @@ func (s *GoofysTest) TestVFS(t *C) {
 
 	// create another file inside subdir to make sure that our
 	// mount check is correct for dir inside the root
-	_, fh = subdir.Create("testfile2", fuseops.OpContext{Pid: uint32(os.Getpid())})
+	_, fh = testCreate(subdir, "testfile2", fuse.Caller{Pid: uint32(os.Getpid())})
 	err = fh.FlushFile()
 	t.Assert(err, IsNil)
 
@@ -3505,21 +3261,21 @@ func (s *GoofysTest) TestVFS(t *C) {
 	t.Assert(err, IsNil)
 	defer resp.Body.Close()
 
-	err = subdir.Rename("testfile2", in, "testfile2")
+	err = testRename(subdir, "testfile2", in, "testfile2")
 	t.Assert(err, IsNil)
 
 	_, err = cloud2.GetBlob(&GetBlobInput{Key: "cloud2Prefix/subdir/testfile2"})
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	resp, err = cloud2.GetBlob(&GetBlobInput{Key: "cloud2Prefix/testfile2"})
 	t.Assert(err, IsNil)
 	defer resp.Body.Close()
 
-	err = in.Rename("testfile2", subdir, "testfile2")
+	err = testRename(in, "testfile2", subdir, "testfile2")
 	t.Assert(err, IsNil)
 
 	_, err = cloud2.GetBlob(&GetBlobInput{Key: "cloud2Prefix/testfile2"})
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	resp, err = cloud2.GetBlob(&GetBlobInput{Key: "cloud2Prefix/subdir/testfile2"})
 	t.Assert(err, IsNil)
@@ -3527,8 +3283,7 @@ func (s *GoofysTest) TestVFS(t *C) {
 }
 
 func (s *GoofysTest) TestMountsList(t *C) {
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
-	s.fs.flags.StatCacheTTL = 1 * time.Minute
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 
 	bucket := "goofys-test-" + RandStringBytesMaskImprSrc(16)
 	cloud := s.newBackend(t, bucket, true)
@@ -3543,9 +3298,9 @@ func (s *GoofysTest) TestMountsList(t *C) {
 	in, err := s.LookUpInode(t, "dir4")
 	t.Assert(in, NotNil)
 	t.Assert(err, IsNil)
-	t.Assert(int(in.ID), Equals, 2)
+	t.Assert(in.StableAttr().Ino, Not(Equals), uint64(0))
 
-	s.readDirIntoCache(t, in.ID)
+	s.readDirIntoCache(t, in)
 	// ensure that listing is listing mounts and root bucket in one go
 	root.dir.cloud = nil
 
@@ -3555,23 +3310,22 @@ func (s *GoofysTest) TestMountsList(t *C) {
 	t.Assert(err, IsNil)
 	t.Assert(*c1.Name, Equals, "cloud1")
 	t.Assert(c1.dir.cloud == cloud, Equals, true)
-	t.Assert(int(c1.ID), Equals, 3)
+	t.Assert(c1.StableAttr().Ino, Not(Equals), uint64(0))
 
 	// pretend we've passed the normal cache ttl
-	s.fs.flags.TypeCacheTTL = 0
-	s.fs.flags.StatCacheTTL = 0
+	s.fs.flags.AttrCacheTTL = 0
 
 	// listing root again should not overwrite the mounts
 	root.dir.cloud = rootCloud
 
-	s.readDirIntoCache(t, in.Parent.ID)
+	s.readDirIntoCache(t, in.parentNode())
 	s.assertEntries(t, in, []string{"cloud1", "file5"})
 
 	c1, err = s.LookUpInode(t, "dir4/cloud1")
 	t.Assert(err, IsNil)
 	t.Assert(*c1.Name, Equals, "cloud1")
 	t.Assert(c1.dir.cloud == cloud, Equals, true)
-	t.Assert(int(c1.ID), Equals, 3)
+	t.Assert(c1.StableAttr().Ino, Not(Equals), uint64(0))
 }
 
 func (s *GoofysTest) TestMountsNewDir(t *C) {
@@ -3580,7 +3334,7 @@ func (s *GoofysTest) TestMountsNewDir(t *C) {
 
 	_, err := s.LookUpInode(t, "dir5")
 	t.Assert(err, NotNil)
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	s.fs.MountAll([]*Mount{
 		&Mount{"dir5/cloud1", cloud, "", false},
@@ -3609,7 +3363,7 @@ func (s *GoofysTest) TestMountsNewMounts(t *C) {
 		&Mount{"dir4/cloud1", cloud, "", false},
 	})
 
-	s.readDirIntoCache(t, in.ID)
+	s.readDirIntoCache(t, in)
 
 	c1, err := s.LookUpInode(t, "dir4/cloud1")
 	t.Assert(err, IsNil)
@@ -3617,7 +3371,7 @@ func (s *GoofysTest) TestMountsNewMounts(t *C) {
 	t.Assert(c1.dir.cloud == cloud, Equals, true)
 
 	_, err = s.LookUpInode(t, "dir4/cloud2")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	s.fs.MountAll([]*Mount{
 		&Mount{"dir4/cloud1", cloud, "", false},
@@ -3693,14 +3447,14 @@ func (s *GoofysTest) TestMountsError(t *C) {
 	t.Assert(errfile.isDir(), Equals, false)
 
 	_, err = s.LookUpInode(t, "dir4/newerror/not_there")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	errfile, err = s.LookUpInode(t, "dir4/initerror/"+initErrBlob)
 	t.Assert(err, IsNil)
 	t.Assert(errfile.isDir(), Equals, false)
 
 	_, err = s.LookUpInode(t, "dir4/initerror/not_there")
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	in, err := s.LookUpInode(t, "dir4/initerror")
 	t.Assert(err, IsNil)
@@ -3710,7 +3464,7 @@ func (s *GoofysTest) TestMountsError(t *C) {
 }
 
 func (s *GoofysTest) TestMountsMultiLevel(t *C) {
-	s.fs.flags.TypeCacheTTL = 1 * time.Minute
+	s.fs.flags.AttrCacheTTL = 1 * time.Minute
 
 	bucket := "goofys-test-" + RandStringBytesMaskImprSrc(16)
 	cloud := s.newBackend(t, bucket, true)
@@ -3750,14 +3504,14 @@ func (s *GoofysTest) testMountsNested(t *C, cloud StorageBackend,
 
 	_, err := s.LookUpInode(t, "dir5")
 	t.Assert(err, NotNil)
-	t.Assert(err, Equals, fuse.ENOENT)
+	t.Assert(err, Equals, syscall.ENOENT)
 
 	s.fs.MountAll(mounts)
 
 	in, err := s.LookUpInode(t, "dir5")
 	t.Assert(err, IsNil)
 
-	s.readDirIntoCache(t, in.ID)
+	s.readDirIntoCache(t, in)
 
 	// make sure all the intermediate dirs never expire
 	time.Sleep(time.Second)
@@ -3765,7 +3519,7 @@ func (s *GoofysTest) testMountsNested(t *C, cloud StorageBackend,
 	t.Assert(err, IsNil)
 	t.Assert(*dirIN.Name, Equals, "in")
 
-	s.readDirIntoCache(t, dirIN.ID)
+	s.readDirIntoCache(t, dirIN)
 
 	dirA, err := s.LookUpInode(t, "dir5/in/a")
 	t.Assert(err, IsNil)
@@ -3778,7 +3532,7 @@ func (s *GoofysTest) testMountsNested(t *C, cloud StorageBackend,
 	t.Assert(*dirDir.Name, Equals, "dir")
 	t.Assert(dirDir.dir.cloud == cloud, Equals, true)
 
-	_, fh := dirIN.Create("testfile", fuseops.OpContext{Pid: uint32(os.Getpid())})
+	_, fh := testCreate(dirIN, "testfile", fuse.Caller{Pid: uint32(os.Getpid())})
 	err = fh.FlushFile()
 	t.Assert(err, IsNil)
 
@@ -3786,7 +3540,7 @@ func (s *GoofysTest) testMountsNested(t *C, cloud StorageBackend,
 	t.Assert(err, IsNil)
 	defer resp.Body.Close()
 
-	_, fh = dirDir.Create("testfile", fuseops.OpContext{Pid: uint32(os.Getpid())})
+	_, fh = testCreate(dirDir, "testfile", fuse.Caller{Pid: uint32(os.Getpid())})
 	err = fh.FlushFile()
 	t.Assert(err, IsNil)
 
@@ -4026,7 +3780,7 @@ func (s *GoofysTest) TestReadDirDash(t *C) {
 	s.setupBlobs(s.cloud, t, blobs)
 
 	// Read the directory and verify its contents.
-	dh := root.OpenDir()
+	dh := testOpenDir(root)
 	defer dh.CloseDir()
 
 	children := namesOf(s.readDirFully(t, dh))
@@ -4037,20 +3791,19 @@ func (s *GoofysTest) TestWriteListFlush(t *C) {
 	root := s.getRoot(t)
 	root.dir.mountPrefix = "this_test/"
 
-	dir, err := root.MkDir("dir")
+	dir, err := testMkdir(root, "dir")
 	t.Assert(err, IsNil)
-	s.fs.insertInode(root, dir)
 
-	in, fh := dir.Create("file1", fuseops.OpContext{})
+	in, fh := testCreate(dir, "file1", fuse.Caller{})
 	t.Assert(in, NotNil)
 	t.Assert(fh, NotNil)
-	s.fs.insertInode(dir, in)
+	// Native Create already linked the child.
 
 	s.assertEntries(t, dir, []string{"file1"})
 
 	// in should still be valid
-	t.Assert(in.Parent, NotNil)
-	t.Assert(in.Parent, Equals, dir)
+	t.Assert(in.parentNode(), NotNil)
+	t.Assert(in.parentNode(), Equals, dir)
 	fh.FlushFile()
 
 	s.assertEntries(t, dir, []string{"file1"})
@@ -4087,35 +3840,33 @@ func (c includes) Check(params []interface{}, names []string) (res bool, error s
 func (s *GoofysTest) TestWriteUnlinkFlush(t *C) {
 	root := s.getRoot(t)
 
-	dir, err := root.MkDir("dir")
+	dir, err := testMkdir(root, "dir")
 	t.Assert(err, IsNil)
-	s.fs.insertInode(root, dir)
 
-	in, fh := dir.Create("deleted", fuseops.OpContext{})
+	in, fh := testCreate(dir, "deleted", fuse.Caller{})
 	t.Assert(in, NotNil)
 	t.Assert(fh, NotNil)
-	s.fs.insertInode(dir, in)
+	// Native Create already linked the child.
 
-	err = dir.Unlink("deleted")
+	err = testUnlink(dir, "deleted")
 	t.Assert(err, IsNil)
 
 	s.disableS3()
 	err = fh.FlushFile()
 	t.Assert(err, IsNil)
 
-	dh := dir.OpenDir()
+	dh := testOpenDir(dir)
 	defer dh.CloseDir()
 	t.Assert(namesOf(s.readDirFully(t, dh)), Not(includes{}), "deleted")
 }
 
 func (s *GoofysTest) TestIssue474(t *C) {
-	s.fs.flags.TypeCacheTTL = 1 * time.Second
+	s.fs.flags.AttrCacheTTL = 1 * time.Second
 	s.fs.flags.Cheap = true
 
 	p := "this_test/"
 	root := s.getRoot(t)
 	root.dir.mountPrefix = "this_test/"
-	root.dir.seqOpenDirScore = 2
 
 	blobs := make(map[string]*string)
 
@@ -4145,7 +3896,7 @@ func (s *GoofysTest) TestIssue474(t *C) {
 }
 
 func (s *GoofysTest) TestReadExternalChangesFuse(t *C) {
-	s.fs.flags.StatCacheTTL = 1 * time.Second
+	s.fs.flags.AttrCacheTTL = 1 * time.Second
 
 	mountPoint := "/tmp/mnt" + s.fs.bucket
 
@@ -4193,7 +3944,7 @@ func (s *GoofysTest) TestReadMyOwnWriteExternalChangesFuse(t *C) {
 }
 
 func (s *GoofysTest) testReadMyOwnWriteFuse(t *C, externalUpdate bool) {
-	s.fs.flags.StatCacheTTL = 1 * time.Second
+	s.fs.flags.AttrCacheTTL = 1 * time.Second
 
 	mountPoint := "/tmp/mnt" + s.fs.bucket
 
@@ -4216,7 +3967,7 @@ func (s *GoofysTest) testReadMyOwnWriteFuse(t *C, externalUpdate bool) {
 		})
 		t.Assert(err, IsNil)
 
-		time.Sleep(s.fs.flags.StatCacheTTL)
+		time.Sleep(s.fs.flags.AttrCacheTTL)
 	}
 
 	fh, err := os.Create(filePath)
@@ -4247,7 +3998,7 @@ func (s *GoofysTest) testReadMyOwnWriteFuse(t *C, externalUpdate bool) {
 	err = fh.Close()
 	t.Assert(err, IsNil)
 
-	time.Sleep(s.fs.flags.StatCacheTTL)
+	time.Sleep(s.fs.flags.AttrCacheTTL)
 
 	root := s.getRoot(t)
 	cloud := &TestBackend{root.dir.cloud, nil}
@@ -4265,7 +4016,7 @@ func (s *GoofysTest) testReadMyOwnWriteFuse(t *C, externalUpdate bool) {
 		_, adlv1 := s.cloud.(*ADLv1)
 		_, isGCS := s.cloud.(*GCSBackend)
 		if !adlv1 && !isGCS {
-			cloud.err = fuse.EINVAL
+			cloud.err = syscall.EINVAL
 		}
 	}
 	// else if there was externalUpdate, we wrote our own
@@ -4278,8 +4029,7 @@ func (s *GoofysTest) testReadMyOwnWriteFuse(t *C, externalUpdate bool) {
 }
 
 func (s *GoofysTest) TestReadMyOwnNewFileFuse(t *C) {
-	s.fs.flags.StatCacheTTL = 1 * time.Second
-	s.fs.flags.TypeCacheTTL = 1 * time.Second
+	s.fs.flags.AttrCacheTTL = 1 * time.Second
 
 	mountPoint := "/tmp/mnt" + s.fs.bucket
 
@@ -4287,11 +4037,6 @@ func (s *GoofysTest) TestReadMyOwnNewFileFuse(t *C) {
 	defer s.umount(t, mountPoint)
 
 	filePath := mountPoint + "/filex"
-
-	// jacobsa/fuse doesn't support setting OpenKeepCache on
-	// CreateFile but even after manually setting in in
-	// fuse/conversions.go, we still receive read ops instead of
-	// being handled by kernel
 
 	fh, err := os.Create(filePath)
 	t.Assert(err, IsNil)

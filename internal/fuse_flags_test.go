@@ -2,6 +2,7 @@ package internal
 
 import (
 	"testing"
+	"time"
 
 	"github.com/urfave/cli"
 )
@@ -28,6 +29,50 @@ func TestFuseCapabilityFlags(t *testing.T) {
 				got := [3]bool{flags.EnableAsyncDIO, flags.EnableAsyncReads, flags.EnableReaddirplus}
 				if got != tc.want {
 					t.Fatalf("FUSE flags = %v; want %v", got, tc.want)
+				}
+				return nil
+			}
+			args := append([]string{"goofys"}, tc.args...)
+			args = append(args, "bucket", t.TempDir())
+			if err := app.Run(args); err != nil {
+				t.Fatal(err)
+			}
+			if !called {
+				t.Fatal("CLI action was not invoked")
+			}
+		})
+	}
+}
+
+func TestInodeCacheFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		limit    uint64
+		interval time.Duration
+		invalid  bool
+	}{
+		{name: "defaults", interval: 5 * time.Minute},
+		{name: "custom", args: []string{"--inode-cache-limit=200", "--inode-eviction-interval=30s"}, limit: 200, interval: 30 * time.Second},
+		{name: "disabled", args: []string{"--inode-cache-limit=0"}, interval: 5 * time.Minute},
+		{name: "disabled with zero interval", args: []string{"--inode-cache-limit=0", "--inode-eviction-interval=0s"}},
+		{name: "zero interval", args: []string{"--inode-cache-limit=1", "--inode-eviction-interval=0s"}, invalid: true},
+		{name: "negative interval", args: []string{"--inode-eviction-interval=-1s"}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := NewApp()
+			called := false
+			app.Action = func(c *cli.Context) error {
+				called = true
+				flags := PopulateFlags(c)
+				if tc.invalid {
+					if flags != nil {
+						t.Fatal("invalid eviction settings were accepted")
+					}
+					return nil
+				}
+				if flags == nil || flags.InodeCacheLimit != tc.limit || flags.InodeEvictionInterval != tc.interval {
+					t.Fatalf("flags=%+v; want limit=%d interval=%v", flags, tc.limit, tc.interval)
 				}
 				return nil
 			}

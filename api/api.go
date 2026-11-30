@@ -15,8 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jacobsa/fuse"
-	"github.com/jacobsa/fuse/fuseutil"
+	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/sirupsen/logrus"
 )
 
@@ -25,29 +24,18 @@ var log = GetLogger("main")
 func Mount(
 	ctx context.Context,
 	bucketName string,
-	flags *FlagStorage) (fs *Goofys, mfs *fuse.MountedFileSystem, err error) {
+	flags *FlagStorage) (fs *Goofys, mfs *fuse.Server, err error) {
 
 	if flags.DebugS3 {
 		SetCloudLogLevel(logrus.DebugLevel)
 	}
 
-	// Mount the file system.
-	mountCfg := &fuse.MountConfig{
-		FSName:                  bucketName,
-		Subtype:                 "goofys",
-		Options:                 flags.MountOptions,
-		ErrorLogger:             GetStdLogger(NewLogger("fuse"), logrus.ErrorLevel),
-		DisableWritebackCaching: true,
-		EnableAsyncDIO:          flags.EnableAsyncDIO,
-		EnableAsyncReads:        flags.EnableAsyncReads,
-		EnableReaddirplus:       flags.EnableReaddirplus,
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
 	}
-
 	if flags.DebugFuse {
-		fuseLog := GetLogger("fuse")
-		fuseLog.Level = logrus.DebugLevel
+		GetLogger("fuse").Level = logrus.DebugLevel
 		log.Level = logrus.DebugLevel
-		mountCfg.DebugLogger = GetStdLogger(fuseLog, logrus.DebugLevel)
 	} else {
 		GetLogger("fuse").Level = logrus.InfoLevel
 	}
@@ -136,14 +124,15 @@ func Mount(
 		startPprof(flags.PProfAddr, fs)
 	}
 
-	server := fuseutil.NewFileSystemServer(FusePanicLogger{fs})
-
-	mfs, err = fuse.Mount(flags.MountPoint, server, mountCfg)
+	mfs, err = fs.MountServer(flags.MountPoint)
 	if err != nil {
 		fs.Destroy()
 		err = fmt.Errorf("Mount: %v", err)
 		return
 	}
+
+	stop := context.AfterFunc(ctx, func() { _ = mfs.Unmount() })
+	go func() { mfs.Wait(); stop(); fs.Destroy() }()
 
 	if flags.MountPrivate {
 		if err2 := syscall.Mount("", flags.MountPoint, "", syscall.MS_PRIVATE, ""); err2 != nil {

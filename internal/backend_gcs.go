@@ -10,10 +10,9 @@ import (
 	"net"
 	"path"
 	"strings"
-	"syscall"
 
 	"cloud.google.com/go/storage"
-	"github.com/jacobsa/fuse"
+	"syscall"
 
 	"golang.org/x/sync/errgroup"
 	syncsem "golang.org/x/sync/semaphore"
@@ -431,7 +430,7 @@ func mapGCSError(err error) error {
 	}
 
 	if err == storage.ErrObjectNotExist {
-		return fuse.ENOENT
+		return syscall.ENOENT
 	}
 
 	// this error can be returned during list operation if the bucket does not exist
@@ -442,9 +441,9 @@ func mapGCSError(err error) error {
 	if e, ok := err.(*googleapi.Error); ok {
 		switch e.Code {
 		case 409:
-			return fuse.EEXIST
+			return syscall.EEXIST
 		case 404:
-			return fuse.ENOENT
+			return syscall.ENOENT
 		// Retryable errors:
 		// https://cloud.google.com/storage/docs/json_api/v1/status-codes#429_Too_Many_Requests
 		// https://cloud.google.com/storage/docs/json_api/v1/status-codes#500_Internal_Server_Error

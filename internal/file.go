@@ -22,8 +22,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jacobsa/fuse"
-	"github.com/jacobsa/fuse/fuseops"
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 type FileHandle struct {
@@ -77,12 +76,12 @@ const readAheadChunk = uint32(20 * 1024 * 1024)
 
 // NewFileHandle returns a new file handle for the given `inode` triggered by fuse
 // operation with the given `opMetadata`
-func NewFileHandle(inode *Inode, opMetadata fuseops.OpContext) *FileHandle {
+func NewFileHandle(inode *Inode, opMetadata fuse.Caller) *FileHandle {
 	tgid, err := GetTgid(opMetadata.Pid)
 	if err != nil {
 		fuseLog.Debugf(
 			"Failed to retrieve tgid for the given pid. pid: %v err: %v inode id: %v err: %v",
-			opMetadata.Pid, err, inode.ID, err)
+			opMetadata.Pid, err, inode.StableAttr().Ino, err)
 	}
 	fh := &FileHandle{inode: inode, Tgid: tgid}
 	fh.cloud, fh.key = inode.cloud()
@@ -556,7 +555,7 @@ func (fh *FileHandle) readFileBlockCache(
 	if offset < 0 || uint64(offset) >= fh.inode.Attributes.Size {
 		// nothing to read
 		if fh.inode.Invalid {
-			err = fuse.ENOENT
+			err = syscall.ENOENT
 		} else if fh.inode.KnownSize == nil {
 			err = io.EOF
 		} else {
@@ -645,7 +644,7 @@ func (fh *FileHandle) readFile(offset int64, buf []byte) (bytesRead int, err err
 	if uint64(offset) >= fh.inode.Attributes.Size {
 		// nothing to read
 		if fh.inode.Invalid {
-			err = fuse.ENOENT
+			err = syscall.ENOENT
 		} else if fh.inode.KnownSize == nil {
 			err = io.EOF
 		} else {
@@ -683,7 +682,7 @@ func (fh *FileHandle) readFile(offset int64, buf []byte) (bytesRead int, err err
 	return
 }
 
-func (fh *FileHandle) Release() {
+func (fh *FileHandle) release() {
 	// read buffers
 	fh.closeAllBuffers()
 
@@ -854,7 +853,10 @@ func (fh *FileHandle) FlushFile() (err error) {
 		return
 	}
 
-	if fh.inode.Parent == nil {
+	fh.inode.mu.Lock()
+	deleted := fh.inode.deleted
+	fh.inode.mu.Unlock()
+	if deleted {
 		// the file is deleted
 		if fh.mpuID != nil {
 			go func() {
@@ -931,7 +933,7 @@ func (fh *FileHandle) FlushFile() (err error) {
 	_, key := fh.inode.cloud()
 	if *fh.mpuName != key {
 		// the file was renamed
-		err = fh.inode.renameObject(fs, PUInt64(uint64(fh.nextWriteOffset)), *fh.mpuName, *fh.inode.FullName())
+		err = fh.inode.renameObject(fs, PUInt64(uint64(fh.nextWriteOffset)), *fh.mpuName, key)
 	}
 
 	return

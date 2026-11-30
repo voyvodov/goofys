@@ -24,7 +24,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -34,7 +33,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/service/s3"
 
-	"github.com/jacobsa/fuse"
+	"syscall"
 )
 
 const (
@@ -206,7 +205,7 @@ func (s *S3Backend) detectBucketLocationByHEAD() (err error, isAws bool) {
 			s3Log.Infof("anonymous bucket detected")
 		}
 	case 400:
-		err = fuse.EINVAL
+		err = syscall.EINVAL
 	case 403:
 		err = syscall.EACCES
 	case 404:
@@ -234,7 +233,7 @@ func (s *S3Backend) detectBucketLocationByHEAD() (err error, isAws bool) {
 func (s *S3Backend) testBucket(key string) (err error) {
 	_, err = s.HeadBlob(&HeadBlobInput{Key: key})
 	if err != nil {
-		if err == fuse.ENOENT {
+		if err == syscall.ENOENT {
 			err = nil
 		}
 	}
@@ -244,7 +243,7 @@ func (s *S3Backend) testBucket(key string) (err error) {
 
 func (s *S3Backend) fallbackV2Signer() (err error) {
 	if s.v2Signer {
-		return fuse.EINVAL
+		return syscall.EINVAL
 	}
 
 	s3Log.Infoln("Falling back to v2 signer")
@@ -282,7 +281,7 @@ func (s *S3Backend) Init(key string) error {
 			// EMC returns 403 because it doesn't support v4 signing
 			// swift3, ceph-s3 returns 400
 			// Amplidata just gives up and return 500
-			if err == syscall.EACCES || err == fuse.EINVAL || err == syscall.EAGAIN {
+			if err == syscall.EACCES || err == syscall.EINVAL || err == syscall.EAGAIN {
 				err = s.fallbackV2Signer()
 				if err != nil {
 					return err
