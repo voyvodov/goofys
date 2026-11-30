@@ -1,37 +1,44 @@
-FROM ubuntu:18.04
-ARG DEBIAN_FRONTEND=noninteractive
+ARG GO_VERSION=1.27.3
+FROM golang:${GO_VERSION}-trixie AS goofys-builder
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY main.go ./
+COPY api/ api/
+COPY internal/ internal/
+RUN CGO_ENABLED=0 go build -trimpath -o /out/goofys .
+
+FROM debian:13-slim
+
 RUN apt-get update && \
-    apt-get -y install --no-install-recommends \
-            # s3fs dependencies \
-            automake autotools-dev fuse g++ git libcurl4-gnutls-dev libfuse-dev \
-            libssl-dev libxml2-dev make pkg-config \
-            # for running goofys benchmark \
-            curl python-setuptools python-pip gnuplot-nox imagemagick awscli \
-            # finally, clean up to make image smaller \
-            && apt-get clean
-# goofys graph generation
-RUN pip install numpy
+    apt-get install -y --no-install-recommends \
+        awscli ca-certificates curl fuse3 gnuplot-nox imagemagick \
+        openssl python3 s3fs util-linux && \
+    rm -rf /var/lib/apt/lists/*
 
-WORKDIR /tmp
+# catfs is only used when CACHE=true, matching the existing cached benchmark.
+ARG CATFS_VERSION=0.8.0
+RUN curl --fail --location --retry 3 \
+        "https://github.com/kahing/catfs/releases/download/v${CATFS_VERSION}/catfs" \
+        --output /usr/local/bin/catfs && \
+    chmod 0755 /usr/local/bin/catfs
 
-ENV PATH=$PATH:/usr/local/go/bin
-ARG GOVER=1.12.6
-RUN curl -O https://storage.googleapis.com/golang/go${GOVER}.linux-amd64.tar.gz && \
-    tar -C /usr/local -xzf go${GOVER}.linux-amd64.tar.gz && \
-    rm go${GOVER}.linux-amd64.tar.gz
+# Use the published release binary so the comparison includes its original build.
+RUN curl --fail --location --retry 3 \
+        https://github.com/voyvodov/goofys/releases/download/v0.26.2/goofys_0.26.2_linux-amd64.tar.gz \
+        --output /tmp/goofys-release.tar.gz && \
+    printf '%s  %s\n' \
+        ef8be2f518211e6cdef3b7201716fd214874d0da51a00b583e411ec311cdb7e3 \
+        /tmp/goofys-release.tar.gz | sha256sum --check && \
+    mkdir /tmp/goofys-release && \
+    tar -xzf /tmp/goofys-release.tar.gz -C /tmp/goofys-release goofys && \
+    install -m 0755 /tmp/goofys-release/goofys /usr/local/bin/goofys-v0.26.2 && \
+    rm -rf /tmp/goofys-release /tmp/goofys-release.tar.gz
 
-RUN git clone --depth 1 https://github.com/s3fs-fuse/s3fs-fuse.git && \
-    cd s3fs-fuse && ./autogen.sh && ./configure && make -j8 > /dev/null && make install && \
-    cd .. && rm -Rf s3fs-fuse
+COPY --from=goofys-builder /out/goofys /usr/local/bin/goofys
+WORKDIR /bench
+COPY bench/ ./
 
-RUN curl -L -O https://github.com/voyvodov/catfs/releases/download/v0.8.0/catfs && \
-    mv catfs /usr/bin && chmod 0755 /usr/bin/catfs
-
-# ideally I want to clear out all the go deps too but there's no
-# way to do that with ADD
-ENV PATH=$PATH:/root/go/bin
-ADD . /root/go/src/github.com/voyvodov/goofys
-WORKDIR /root/go/src/github.com/voyvodov/goofys
-RUN go get . && make install
-
-ENTRYPOINT ["/root/go/src/github.com/voyvodov/goofys/bench/run_bench.sh"]
+ENV RESULTS_DIR=/results
+ENTRYPOINT ["/bench/run_bench.sh"]

@@ -7,10 +7,16 @@ Enabling --cache has little impact on write speed (since catfs implements a writ
 
 ![Cached Benchmark result](/bench/cache/bench.png?raw=true "Cached Benchmark")
 
-To run the benchmark, configure EC2's instance role to be able to write to `$TESTBUCKET`, and then do:
-```ShellSession
-$ export AWS_ACCESS_KEY_ID=AKID1234567890
-$ export AWS_SECRET_ACCESS_KEY=MY-SECRET-KEY
-$ sudo docker run -e BUCKET=$TESTBUCKET -e CACHE=true --rm --privileged --net=host -v /tmp/cache:/tmp/cache voyvodov/goofys-bench
-# result will be written to $TESTBUCKET
+To run the cached benchmark locally against RustFS, from the repository root:
+
+```sh
+CACHE=true ./bench/run_bench.local.sh
+# A shorter run:
+CACHE=true FAST=true ./bench/run_bench.local.sh
 ```
+
+The runner builds the Debian 13 benchmark image, starts RustFS, creates the
+bucket, and removes the containers on exit. Results are saved under
+`bench/results/`, including `bench-cached.png` for the full suite. The figure
+above is a historical AWS result; new local runs measure RustFS. See the
+[benchmark instructions](../../README.md#benchmark) for configuration options.

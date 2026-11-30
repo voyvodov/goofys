@@ -1,18 +1,13 @@
 #!/bin/bash
 
-: ${TRAVIS:="false"}
 : ${FAST:="false"}
 : ${test:=""}
 : ${CACHE:="false"}
 : ${CLEANUP:="true"}
 : ${MOUNT_LOG:="mount.log"}
+: ${DROP_CACHES:="true"}
 
 iter=10
-
-if [ "$TRAVIS" != "false" ]; then
-    set -o xtrace
-    iter=1
-fi
 
 if [ "$FAST" != "false" ]; then
     iter=1
@@ -56,13 +51,9 @@ PID=$!
 function cleanup {
     if [ $MOUNTED == 1 ]; then
         popd >/dev/null
-	if [ "$CLEANUP" = "true" ]; then
-            if [ "$TRAVIS" != "false" ]; then
-		rmdir $prefix
-            else
-		rmdir $prefix >& /dev/null || true # riofs doesn't support rmdir
-            fi
-	fi
+        if [ "$CLEANUP" = "true" ]; then
+            rmdir $prefix >& /dev/null || true # riofs doesn't support rmdir
+        fi
     fi
 
     if [ "$PID" != "" ]; then
@@ -105,13 +96,10 @@ function wait_for_mount {
     fi
 }
 
-if [ "$TRAVIS" == "false" -a "$cmd" != "cat" ]; then
+if [ "$cmd" != "cat" ]; then
     wait_for_mount
-    MOUNTED=1
-else
-    # in travis we mount things externally so we know we are mounted
-    MOUNTED=1
 fi
+MOUNTED=1
 
 mkdir -p "$prefix"
 pushd "$prefix" >/dev/null
@@ -122,7 +110,7 @@ if [ $(id -u) != 0 ]; then
 fi
 
 function drop_cache {
-    if [ "$TRAVIS" == "false" ]; then
+    if [ "$DROP_CACHES" == "true" ]; then
         (echo 3 | $SUDO tee /proc/sys/vm/drop_caches) > /dev/null
     fi
 }
@@ -153,27 +141,11 @@ function run_test {
     fi
 
     echo -n "$test "
-    if [ $# -gt 1 ]; then
-        time $test $@
-    else
-        time $test
-    fi
+    time "$test" "$@"
 }
 
 function get_howmany {
-    if [ "$TRAVIS" != "false" ]; then
-	if [ $# == 2 ]; then
-	    howmany=$2
-	else
-            howmany=10
-	fi
-    else
-        if [ $# == 0 ]; then
-            howmany=100
-        else
-            howmany=$1
-        fi
-    fi
+    howmany=${1:-100}
 }
 
 function create_files {
@@ -236,7 +208,7 @@ function create_files_parallel {
     get_howmany $@
 
     (for i in $(seq 1 $howmany); do
-        (echo $i > file$i && echo "created file$i") & true
+        (echo $i > file$i) & true
     done
     wait)
 }
@@ -334,12 +306,12 @@ if [ "$t" = "" -o "$t" = "io" ]; then
 fi
 
 if [ "$t" = "" -o "$t" = "ls" ]; then
-    create_files_parallel 2000 2000
+    create_files_parallel 2000
     for i in $(seq 1 $iter); do
-        run_test ls_files 2000 2000
+        run_test ls_files 2000
     done
     if [ "$CLEANUP" = "true" ]; then
-	rm_files 2000 2000
+	rm_files 2000
     fi
 fi
 
@@ -350,7 +322,7 @@ if [ "$t" = "ls_create" ]; then
 fi
 
 if [ "$t" = "ls_ls" ]; then
-    run_test ls_files 1000 1000
+    run_test ls_files 1000
 fi
 
 if [ "$t" = "ls_rm" ]; then

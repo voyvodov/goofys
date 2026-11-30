@@ -1,74 +1,95 @@
-<img src="doc/goofys.png" height="32" width="32" align="middle" /> Goofys is a high-performance, POSIX-ish [Amazon S3](https://aws.amazon.com/s3/) file system written in Go
+<img src="doc/goofys.png" height="32" width="32" align="middle" /> Goofys mounts object storage as a FUSE filesystem written in Go.
 
-[![Build Status](https://travis-ci.org/voyvodov/goofys.svg?branch=master)](https://travis-ci.org/voyvodov/goofys)
-[![Github All Releases](https://img.shields.io/github/downloads/voyvodov/goofys/total.svg)](https://github.com/voyvodov/goofys/releases/)
-[![Twitter Follow](https://img.shields.io/twitter/follow/s3goofys.svg?style=social&label=Follow)](https://twitter.com/s3goofys)
-[![Stack Overflow Questions](https://img.shields.io/stackexchange/stackoverflow/t/goofys?label=Stack%20Overflow%20questions)](https://stackoverflow.com/search?q=%5Bgoofys%5D+is%3Aquestion)
+[![CI](https://github.com/voyvodov/goofys/actions/workflows/ci.yml/badge.svg)](https://github.com/voyvodov/goofys/actions/workflows/ci.yml)
+[![GitHub downloads](https://img.shields.io/github/downloads/voyvodov/goofys/total.svg)](https://github.com/voyvodov/goofys/releases/)
 
 # Overview
 
-Goofys allows you to mount an S3 bucket as a filey system.
+Goofys exposes buckets and object prefixes as files and directories. It supports
+S3-compatible endpoints, including RustFS and Amazon S3, and has additional
+backends for Google Cloud Storage and Azure storage.
 
-It's a Filey System instead of a File System because goofys strives
-for performance first and POSIX second. Particularly things that are
-difficult to support on S3 or would translate into more than one
-round-trip would either fail (random writes) or faked (no per-file
-permission). Goofys does not have an on disk data cache (checkout
-[catfs](https://github.com/voyvodov/catfs)), and consistency model is
-close-to-open.
+Goofys favors sequential transfers and cached metadata over full POSIX semantics.
+It uses memory for buffering and caching; an optional
+[catfs](https://github.com/kahing/catfs) layer provides a disk data cache.
+Writes are committed through FUSE flush requests, normally issued when a file is
+closed. Changes made by other clients become visible subject to metadata and
+kernel caching. See [filesystem semantics and limitations](#filesystem-semantics-and-limitations)
+before using applications that require local-filesystem behavior.
 
 # Installation
 
-* On Linux, install via [pre-built binaries](https://github.com/voyvodov/goofys/releases/latest/download/goofys). 
-You may also need to install fuse too if you want to mount it on startup.
+The current build and CI target Linux. Install FUSE and make sure `/dev/fuse` is
+available; on Debian or Ubuntu, install the `fuse3` package for the runtime
+mount/unmount helpers.
 
-* On macOS, install via [Homebrew](https://brew.sh/):
+[Releases](https://github.com/voyvodov/goofys/releases/) provide Linux amd64
+archives and Debian packages. Extract an archive and put its `goofys` executable
+on `PATH`, or install the Debian package. The executable is distributed inside
+an archive, rather than as a standalone release asset named `goofys`.
 
-```ShellSession
-$ brew cask install osxfuse
-$ brew install goofys
+This README describes the current source tree. Published v0.26.2 predates the
+go-fuse migration and uses different cache flags; build from source for the
+behavior and options documented here.
+
+Building from source requires Go **1.27.3 or later**, as specified in
+[go.mod](go.mod), plus Git and Make:
+
+```sh
+git clone https://github.com/voyvodov/goofys.git
+cd goofys
+make build
 ```
 
-* Or build from source with Go 1.10 or later:
-
-```ShellSession
-$ export GOPATH=$HOME/work
-$ go get github.com/voyvodov/goofys
-$ go install github.com/voyvodov/goofys
-```
+`make install` installs the executable with `go install`, using `GOBIN` or the
+usual `$(go env GOPATH)/bin` directory. The commands below assume `goofys` is on
+`PATH`; use `./goofys` when running the binary built in the repository.
 
 # Usage
 
-```ShellSession
-$ cat ~/.aws/credentials
-[default]
-aws_access_key_id = AKID1234567890
-aws_secret_access_key = MY-SECRET-KEY
-$ $GOPATH/bin/goofys <bucket> <mountpoint>
-$ $GOPATH/bin/goofys <bucket:prefix> <mountpoint> # if you only want to mount objects under a prefix
+Create an empty mount directory and configure credentials for your storage
+service. For an existing RustFS server and bucket:
+
+```sh
+export AWS_ACCESS_KEY_ID=rustfsadmin
+export AWS_SECRET_ACCESS_KEY=rustfsadmin
+mkdir -p mnt
+goofys -f --endpoint http://127.0.0.1:9000 my-bucket mnt
 ```
 
-Users can also configure credentials via the
-[AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-getting-started.html)
-or the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables.
+Use the credentials configured on your server. The `AWS_` environment variable
+names are also used for S3-compatible services such as RustFS. For Amazon S3,
+omit `--endpoint`. Credentials can also come from `~/.aws/credentials`; select
+a named profile with `--profile`.
 
-To mount an S3 bucket on startup, make sure the credential is
-configured for `root`, and can add this to `/etc/fstab`:
-
+```sh
+goofys bucket /mountpoint
+goofys bucket:prefix /mountpoint
 ```
-goofys#bucket   /mnt/mountpoint        fuse     _netdev,allow_other,--file-mode=0666,--dir-mode=0777    0       0
+
+`-f` runs in the foreground and logs to stderr. Without it, Goofys runs as a
+daemon and uses syslog. Unmount with `fusermount3 -u /mountpoint`; a foreground
+mount can also be stopped with Ctrl-C.
+
+For mounting at startup, configure credentials for the user performing the
+mount, usually root, and add an entry to `/etc/fstab`:
+
+```fstab
+goofys#bucket /mnt/mountpoint fuse _netdev,allow_other 0 0
 ```
 
-See also: [Instruction for Azure Blob Storage, Azure Data Lake Gen1, and Azure Data Lake Gen2](https://github.com/voyvodov/goofys/blob/master/README-azure.md).
+Non-root mounts using `allow_other` require `user_allow_other` in
+`/etc/fuse.conf`. `--private` requests a private mount, useful when bind-mounting
+Goofys into containers to avoid mount propagation.
 
-Got more questions? Check out [questions other people asked](https://github.com/voyvodov/goofys/issues?utf8=%E2%9C%93&q=is%3Aissue%20label%3Aquestion%20)
+See the [GCS instructions](README-gcs.md) and
+[Azure instructions](README-azure.md) for other backends.
 
 ## Optional FUSE capabilities
 
 READDIRPLUS is enabled by default, returning inode attributes with directory
 entries. Use `--no-readdirplus` to disable it. Asynchronous direct I/O and
-buffered reads are disabled by default and can be enabled independently with
-`--async-dio` and `--async-reads`:
+buffered reads are disabled by default and can be enabled independently:
 
 ```sh
 goofys --async-dio --async-reads bucket /mountpoint
@@ -76,146 +97,235 @@ goofys --async-dio --async-reads bucket /mountpoint
 
 # Filesystem caching and diagnostics
 
-Goofys uses `github.com/hanwen/go-fuse/v2/fs`. go-fuse owns the live inode
-namespace, lookup references, open handle registration, and directory offsets.
-Nodes are discovered on lookup and released when the kernel forgets them.
-Directory listings cache object metadata without constructing a parallel inode tree.
+Goofys uses the higher-level `github.com/hanwen/go-fuse/v2/fs` API. go-fuse owns
+the live inode tree, lookup references, open handles, and directory offsets.
+Directory listings cache object metadata separately from the live inode tree.
 
-`--attr-cache-ttl` defaults to `1s` and controls metadata freshness,
-directory-entry caching, and go-fuse's `EntryTimeout` and `AttrTimeout`. The former
-`--inode-cache-ttl` option and custom inode eviction worker have been removed.
-Kernel-held nodes remain live until FORGET;
-this timeout is not a strict limit on process memory.
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--attr-cache-ttl` | `5m` | Metadata and directory-entry freshness, including go-fuse's `EntryTimeout` and `AttrTimeout`. |
+| `--inode-cache-limit` | `0` | Soft target for live inodes, including the root; zero disables eviction. |
+| `--inode-eviction-interval` | `5m` | Interval between inode invalidation passes when a nonzero limit is configured. |
+| `--block-read-cache` | Off | Enables the optional in-memory block read-ahead cache. |
+| `--cache` | Off | Enables the external catfs disk data cache; requires catfs and `-o allow_other`. |
 
-`--inode-cache-limit` sets a soft target for the number of live inodes, including
-the root (default: `1000000`; `0` disables eviction). Every
-`--inode-eviction-interval` (default: `1m`), Goofys walks the library tree and
-calls the parent's `NotifyEntry` for the oldest idle entries above that target.
-For example: `--inode-cache-limit 1000000 --inode-eviction-interval 30s`.
-Entries must have been idle for at least one interval. Open files, open
-directories, mount anchors, and directories with live children are skipped.
-Recency reflects requests seen by Goofys; kernel cache hits are invisible.
-Notifications run without filesystem locks, and go-fuse releases nodes only
-when the kernel sends FORGET. Pinned entries and new activity can keep the count
-above the target. Successful notifications are rotated behind other candidates
-to prevent pinned entries from monopolizing successive passes. This limits
-inode retention on a best-effort basis, not bytes used by listing or data caches.
+`--attr-cache-ttl` replaces the former `--stat-cache-ttl` and `--type-cache-ttl`
+options. `--inode-cache-ttl` has also been removed. Metadata TTLs affect how soon
+external changes can be discovered; they do not impose a memory limit.
 
-Send `kill -HUP <pid>` to log `Current state: <json>` at INFO level. Each dump
-contains compact JSON on one log line and uses the normal logging destination.
-The dump includes a count of nodes in the library tree, goroutine count, and Go
-heap statistics. It does not maintain a second registry of inode references or
-handles for diagnostics. SIGHUP keeps the mount running. SIGUSR1 reports node
-counts and requests memory reclamation.
+To request a target of one million inodes with checks every 30 seconds:
 
-The public `Mount` function returns a `*fuse.Server`; call `Wait()` to wait for
-unmounting. Canceling the supplied context requests an unmount. `NewGoofys`
-initializes the node filesystem; `MountServer` mounts and serves it and starts
-periodic inode invalidation when enabled. Unmounting or calling `Destroy` stops
-that worker.
+```sh
+goofys --inode-cache-limit 1000000 --inode-eviction-interval 30s bucket /mountpoint
+```
+
+When the count exceeds the target, Goofys sends `NotifyEntry` invalidations for
+the oldest eligible entries. Entries must have been idle for at least one
+interval. Open files, open directories, mount anchors, and directories with
+live children are skipped. Recency reflects requests received by Goofys;
+accesses satisfied entirely by kernel caches are invisible.
+
+The kernel decides when to send FORGET and release lookup references, so this
+is a soft target. Notifications do not guarantee immediate removal, and pinned
+entries can keep the count above the target. The limit does not bound listing
+metadata, data buffers, or total process memory. Invalidation passes above the
+target normally log `inode cache: observed=... limit=... invalidated=...` at INFO.
+
+Send `kill -HUP <pid>` to log `Current state: <json>` at INFO. The JSON is compact
+and occupies one log line; it includes the live tree's inode count, goroutine
+count, and Go heap statistics. SIGHUP keeps the mount running. SIGUSR1 reports
+node counts and requests memory reclamation.
+
+`--pprof-addr localhost:6060` enables Go profiling under `/debug/pprof/` and a
+plain inode count at `/debug/inodes`.
+
+# Filesystem semantics and limitations
+
+The go-fuse migration changes FUSE integration, not the object-storage model.
+The following limitations still apply to the current implementation:
+
+| Operation | Current behavior |
+| --- | --- |
+| Writes | Writes must move forward within a handle. Rewriting an earlier offset returns `ENOTSUP`; forward gaps are filled with zeroes. General random updates and POSIX append semantics are unsupported. |
+| Modes and ownership | All files and directories use mount-wide `--file-mode`, `--dir-mode`, `--uid`, and `--gid` values. Per-object Unix permissions and ownership are not stored. |
+| Attribute changes | `chmod`, `chown`, timestamp changes, and size-only truncation are not implemented by `Setattr`. Requests can report success while leaving the object unchanged. |
+| Links | Creating symbolic links and hard links is unsupported. |
+| Timestamps | Reported access time and change time are both set to the reported modification time. |
+| Rename | On S3-compatible and other copy/delete backends, rename is not atomic. Directory renames are limited to 1,000 backend objects, counting nested objects and directory markers; exceeding the limit returns `E2BIG`. Backends with native directory rename can bypass this copy/delete limit. Rename exchange and no-replace flags are unsupported. |
+| Unlink after an external deletion | If a cached name's object was already deleted elsewhere, unlink can still succeed because backend `ENOENT` is treated as success. |
+| Flush and durability | `fsync` returns success without forcing an upload. Multipart parts may upload while writing, but object completion happens in FUSE `Flush`, normally on close. |
+| Capacity reporting | `statfs`/`df` report synthetic capacity and inode counts, not actual bucket usage, free space, or quotas. |
+
+The directory rename limit does not limit directory listing size: listings
+follow backend pagination. Separate mounts do not provide a fully coherent
+shared namespace; cached metadata can delay visibility of other clients'
+changes.
 
 # Benchmark
 
-Using `--attr-cache-ttl 1s` for goofys
-`-ostat_cache_expire=1` for s3fs to simulate cold runs. Detail for the
-benchmark can be found in
-[bench.sh](https://github.com/voyvodov/goofys/blob/master/bench/bench.sh). [Raw data](https://github.com/voyvodov/goofys/blob/master/bench/)
-is available as well. The test was run on an EC2 m5.4xlarge in us-west-2a
-connected to a bucket in us-west-2. Units are seconds.
+Benchmarks run locally against an isolated **RustFS** container. The runner
+creates its own bucket through RustFS's S3-compatible API. Both compared
+filesystems use the same service and bucket over a private Docker network.
+
+The [runner](bench/run_bench.local.sh) builds the
+[Debian 13 benchmark image](bench/Dockerfile) from the current working tree,
+starts RustFS through [Docker Compose](bench/compose.yml), waits for readiness,
+and creates the bucket. It then runs s3fs and the current Goofys build in
+sequence. Filesystems are mounted separately for benchmark phases.
+Containers and their data are removed when the runner exits;
+result files remain on the host.
+
+Use a Linux host with Docker, the Compose plugin (`docker compose`), and
+`/dev/fuse` available. The supplied catfs binary is for Linux amd64. The build
+runs in a Go container; the benchmark image contains s3fs, Python, and the
+plotting tools.
+
+```sh
+# Full suite: ten measurements per operation, 1 GB I/O files.
+make bench
+
+# One measurement per operation, 100 MB I/O files.
+FAST=true make bench
+
+# Enable disk data caching for the comparison.
+CACHE=true FAST=true make bench
+
+# Run only the listing workload.
+FAST=true ./bench/run_bench.local.sh ls
+```
+
+The full suite measures these workloads from [bench.sh](bench/bench.sh):
+
+| Workload | What is timed |
+| --- | --- |
+| Sequential create and unlink | Creating 100 small files, then deleting 100 files. |
+| Parallel create and unlink | Creating 100 small files concurrently, then deleting them concurrently. |
+| Listing | Listing a directory containing 1,000 files with `ls -1 --color=always`. |
+| Tree traversal | Running `find` over 90 directories and 729 files: 820 entries including the root. |
+| Write | Writing 1 GB of generated data; 100 MB with `FAST=true`. |
+| Read | Reading the file and verifying its MD5 checksum. |
+| First byte | Reading one byte with `dd`. |
+
+Create and unlink are separate measurements, giving nine measured operations
+in total. The standalone `ls` workload uses 2,000 files; the full suite uses
+1,000. I/O sizes are decimal MB/GB, and timings include the data generation,
+checksum, and command overhead within each measured function.
+
+Cache settings are explicit:
+
+- Current Goofys uses `--attr-cache-ttl 1s`.
+- s3fs uses `-ostat_cache_expire=1`.
+- `CACHE=false` disables the optional disk data caches. `CACHE=true` uses catfs
+  for Goofys, or s3fs's own `use_cache` option. Cached I/O primes the data cache
+  before timing reads; metadata caching still applies.
+- By default, the privileged benchmark container drops the host's Linux page
+  cache before each timed operation, then waits two seconds. Set
+  `DROP_CACHES=false` to skip page-cache dropping. RustFS and other application
+  caches may remain warm.
+
+The [formatter](bench/bench_format.py) reports wall-clock seconds. For each
+operation and filesystem, it removes samples more than two population standard
+deviations from the initial mean, then calculates the remaining samples' mean,
+minimum, and maximum. Charts show the mean with min/max error bars; these are
+not confidence intervals.
+
+Results are written to `bench/results/` by default:
+
+- `bench.goofys` and `bench.s3fs` contain raw timing output.
+- `bench.data` is tab-separated: operation, current mean/min/max, comparison
+  mean/min/max.
+- Full runs generate `bench.png`, or `bench-cached.png` with `CACHE=true`.
+  Individual workloads produce timing data without the combined chart.
+- `mount.log` contains mount output from the latest phase. Running again
+  replaces the timings and generated summary/chart.
 
 ![Benchmark result](/bench/bench.png?raw=true "Benchmark")
 
-To run the benchmark, configure EC2's instance role to be able to write to `$TESTBUCKET`, and then do:
-```ShellSession
-$ sudo docker run -e BUCKET=$TESTBUCKET -e CACHE=false --rm --privileged --net=host -v /tmp/cache:/tmp/cache voyvodov/goofys-bench
-# result will be written to $TESTBUCKET
+Other runner settings are:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BENCH_RESULTS_DIR` | `bench/results/` | Set an absolute host path to change the output location. |
+| `RUSTFS_IMAGE` | `rustfs/rustfs:1.0.4` | RustFS image used for the benchmark server. |
+| `BUCKET` | `goofys-bench` | Bucket created on the isolated server. |
+| `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY` | `rustfsadmin` for both | Credentials configured on both the server and clients. |
+| `GO_VERSION` | `1.27.3` | Go toolchain used to build the current source in the image. |
+
+To use an existing RustFS server instead of the Compose-managed server:
+
+```sh
+docker build -f bench/Dockerfile -t goofys-bench .
+mkdir -p bench/results
+docker run --rm --privileged --network host \
+  -e ENDPOINT=http://127.0.0.1:9000 -e FAST=true \
+  -v "$PWD/bench/results:/results" goofys-bench
 ```
 
-See also: [cached benchmark result](https://github.com/voyvodov/goofys/blob/master/bench/cache/README.md) and [result on Azure](https://github.com/voyvodov/goofys/blob/master/bench/azure/README.md).
+Pass `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` with `-e` when that server uses
+different credentials. Use a dedicated benchmark bucket: the runner creates
+and deletes workload objects under `test_dir/`.
 
-# License
+# Running tests
 
-Copyright (C) 2015 - 2019 Ka-Hing Cheung
-
-Licensed under the Apache License, Version 2.0
-
-# Current Status
-
-goofys has been tested under Linux and macOS.
-
-List of non-POSIX behaviors/limitations:
-  * only sequential writes supported
-  * does not store file mode/owner/group
-    * use `--(dir|file)-mode` or `--(uid|gid)` options
-  * does not support symlink or hardlink
-  * `ctime`, `atime` is always the same as `mtime`
-  * cannot `rename` directories with more than 1000 children
-  * `unlink` returns success even if file is not present
-  * `fsync` is ignored, files are only flushed on `close`
-
-## Running tests
-
-Run `make test` with Go, Docker, curl, and FUSE installed. The runner starts
-an isolated `rustfs/rustfs:1.0.4` container, waits for readiness, runs the
-tests, and removes the container when it exits. Set `RUSTFS_IMAGE` to test
-another RustFS image.
-
-To use an existing RustFS server instead of starting a container:
+Run `make test` with the required Go toolchain, Docker, curl, and FUSE installed.
+The runner starts an isolated `rustfs/rustfs:1.0.4` container, waits for readiness,
+runs the internal filesystem/backend tests, and removes the container on exit.
+Set `RUSTFS_IMAGE` to test another RustFS image. To use an existing server:
 
 ```sh
 TEST_ENDPOINT_URL=http://127.0.0.1:9000 make test
 ```
 
-The test credentials default to `rustfsadmin` / `rustfsadmin`. Set
-`RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` when using different credentials.
-Use a dedicated test server: the suite creates and deletes buckets and objects.
-Existing cloud test modes selected with `CLOUD`, `AWS`, or `GCS` remain available.
+Credentials default to `rustfsadmin` / `rustfsadmin`; override them with
+`RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`. Use a dedicated test server because
+the suite creates and deletes buckets and objects. Existing cloud test modes
+selected with `CLOUD`, `AWS`, or `GCS` remain available in
+[test/run-tests.sh](test/run-tests.sh).
 
-`./test/run-tests.local.sh` runs the suite in Docker Compose with FUSE access
-and requires Docker Compose v2. For the manual parallel-read test, first start
-RustFS with `docker compose -f test/docker-compose.tests.yml up -d --wait rustfs`,
-then run `./test/prepare_parallel_read.sh` (requires AWS CLI). Mount its `test`
-bucket at `mnt` with the RustFS endpoint and credentials before running
+`./test/run-tests.local.sh` runs the suite in Docker Compose with FUSE access.
+`make check` runs static analysis, formatting checks, and module-file checks.
+
+For the manual parallel-read test, start RustFS with
+`docker compose -f test/docker-compose.tests.yml up -d --wait rustfs`, then run
+`./test/prepare_parallel_read.sh` (requires AWS CLI). Mount its `test` bucket at
+`mnt` using the RustFS endpoint and credentials before running
 `./test/run_parallel_read.sh`. Stop the server afterwards with
 `docker compose -f test/docker-compose.tests.yml down --volumes`.
 
-## Compatibility with non-AWS S3
+# Storage backends
 
-goofys has been tested with the following non-AWS S3 providers:
+The S3 backend accepts custom endpoints through `--endpoint`. RustFS is the
+backend exercised by default local tests and CI. Compatibility with other
+S3-compatible services depends on the operations they implement.
 
-* Amplidata / WD ActiveScale
-* Ceph (ex: Digital Ocean Spaces, DreamObjects, gridscale)
-* EdgeFS
-* EMC Atmos
-* Google Cloud Storage
-* Minio (limited)
-* OpenStack Swift
-* RustFS
-* S3Proxy
-* Scaleway
-* Wasabi
+Additional backend implementations include Google Cloud Storage, Azure Blob
+Storage, and Azure Data Lake Storage Gen2. Configuration examples are in
+[README-gcs.md](README-gcs.md) and [README-azure.md](README-azure.md). The tree
+also contains legacy Azure Data Lake Storage Gen1 code, but
+[that service has retired](https://learn.microsoft.com/en-us/power-query/connectors/azure-data-lake-storage-gen1).
 
-Additionally, goofys also works with the following non-S3 object stores:
+# Library and CSI integration
 
-* Azure Blob Storage
-* Azure Data Lake Gen1
-* Azure Data Lake Gen2
+The public [`api.Mount`](api/api.go) function returns a `*Goofys` and a
+`*fuse.Server`. Call `Wait()` on the server to wait for unmounting; canceling the
+supplied context requests an unmount. `NewGoofys` initializes the filesystem,
+and `MountServer` mounts it and starts inode invalidation when configured.
+Unmounting or calling `Destroy` stops that worker.
 
-## Integration with [meta-fuse-csi-plugin](https://github.com/pfnet-research/meta-fuse-csi-plugin/tree/main)
+[`meta-fuse-csi-plugin/`](meta-fuse-csi-plugin/) contains CSI integration
+components and a `fusermount3-proxy` in a separate Go module, adapted from
+[meta-fuse-csi-plugin](https://github.com/pfnet-research/meta-fuse-csi-plugin).
 
-This repository also contains files from the the meta-fuse-csi-plugin repository with more information being found [here](https://github.com/voyvodov/aaw/blob/master/docs/dev/features/netapp-mounting/overview.md#integration-with-netapp). The initial commit to add them is [here](https://github.com/voyvodov/goofys/commit/9db676b41fd4546c06d7fd1df6afbac44d29bde5) with subsequent commits refining the process.
-The purpose of this was to [simplify the process described here](https://github.com/voyvodov/aaw/blob/master/docs/dev/features/netapp-mounting/overview.md#deployment-checklist).
+# License
+
+Copyright (C) 2015 - 2019 Ka-Hing Cheung.
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
 
 # References
 
-  * Data is stored on [Amazon S3](https://aws.amazon.com/s3/)
-  * [Amazon SDK for Go](https://github.com/aws/aws-sdk-go)
-  * Other related fuse filesystems
-    * [catfs](https://github.com/voyvodov/catfs): caching layer that can be used with goofys
-    * [s3fs](https://github.com/s3fs-fuse/s3fs-fuse): another popular filesystem for S3
-    * [gcsfuse](https://github.com/googlecloudplatform/gcsfuse):
-      filesystem for
-      [Google Cloud Storage](https://cloud.google.com/storage/). Goofys
-      borrowed some skeleton code from this project.
-  * [RustFS](https://rustfs.com/) is used for local and CI S3 tests
-  * [go-fuse/v2](https://github.com/hanwen/go-fuse), using its higher-level `fs` API
+- [go-fuse/v2](https://github.com/hanwen/go-fuse), using its higher-level `fs` API.
+- [RustFS](https://rustfs.com/), the backend for local benchmarks and CI tests.
+- [AWS SDK for Go v1](https://github.com/aws/aws-sdk-go), used by the S3 backend.
+- [catfs](https://github.com/kahing/catfs), the optional disk data cache.
+- [s3fs](https://github.com/s3fs-fuse/s3fs-fuse), the default benchmark comparison.

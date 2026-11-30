@@ -15,6 +15,7 @@ set boxwidth 0.8
 set xtic rotate
 unset ytics
 set y2tics rotate by 90
+set link y2
 
 #set yrange [0:100];
 
