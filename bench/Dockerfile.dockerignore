@@ -1,0 +1,12 @@
+**
+!go.mod
+!go.sum
+!main.go
+!api/
+!api/**
+!internal/
+!internal/**
+!bench/
+!bench/*.sh
+!bench/*.py
+!bench/*.gnuplot

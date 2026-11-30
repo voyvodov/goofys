@@ -15,6 +15,10 @@ LDFLAGS=-ldflags "-X=github.com/voyvodov/goofys/internal.VersionNumber=$(VERSION
 test:
 	./test/run-tests.sh
 
+.PHONY: bench
+bench:
+	./bench/run_bench.local.sh
+
 get-deps:
 	go mod download
 

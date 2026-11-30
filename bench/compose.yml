@@ -1,0 +1,38 @@
+services:
+  rustfs:
+    image: ${RUSTFS_IMAGE:-rustfs/rustfs:1.0.4}
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
+      RUSTFS_CONSOLE_ENABLE: 'false'
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:9000/health/ready]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  benchmarks:
+    image: goofys-bench
+    build:
+      context: ..
+      dockerfile: bench/Dockerfile
+      args:
+        GO_VERSION: ${GO_VERSION:-1.27.3}
+    privileged: true
+    devices:
+      - /dev/fuse
+    volumes:
+      - ${BENCH_RESULTS_DIR:-./results}:/results
+    environment:
+      ENDPOINT: http://rustfs:9000
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
+      BUCKET: ${BUCKET:-goofys-bench}
+      FAST: ${FAST:-false}
+      CACHE: ${CACHE:-false}
+      PROG: ${PROG:-s3fs}
+      DROP_CACHES: ${DROP_CACHES:-true}
+    depends_on:
+      rustfs:
+        condition: service_healthy

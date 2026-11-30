@@ -1,91 +1,60 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
+"""Summarize timing samples from goofys and a comparison filesystem."""
 
-import numpy
+import os
+import re
+import statistics
 import sys
 
-def filter_outliers(numbers, mean, std):
-    if len(numbers) == 1:
-        return numbers
-    return filter(lambda x: abs(x - mean) < 2 * std, numbers)
-
-op_str = {
-    'create_files' : 'Create 100 files',
-    'create_files_parallel' : 'Create 100 files (parallel)',
-    'rm_files' : 'Unlink 100 files',
-    'rm_files_parallel' : 'Unlink 100 files (parallel)',
-    'ls_files' : 'ls with 1000 files',
-    'find_files' : "`find' with 1000 dirs/files",
-    'write_md5' : 'Write 1GB',
-    'read_first_byte' : 'Time to 1st byte',
-    'read_md5' : 'Read 1GB',
+IO_SIZE = "100MB" if os.environ.get("FAST") == "true" else "1GB"
+OPERATIONS = {
+    "create_files": "Create 100 files",
+    "create_files_parallel": "Create 100 files (parallel)",
+    "rm_files": "Unlink 100 files",
+    "rm_files_parallel": "Unlink 100 files (parallel)",
+    "ls_files": "ls with 1000 files",
+    "find_files": "`find' with 1000 dirs/files",
+    "write_md5": f"Write {IO_SIZE}",
+    "read_md5": f"Read {IO_SIZE}",
+    "read_first_byte": "Time to 1st byte",
 }
-
-outputOrder = [
-    'create_files',
-    'create_files_parallel',
-    'rm_files',
-    'rm_files_parallel',
-    'ls_files',
-    'find_files',
-    'write_md5',
-    'read_md5',
-    'read_first_byte',
-]
-
-f = sys.argv[1]
-data = open(f).readlines()
-#print 'operation | goofys |  s3fs  | speedup'
-#print '----------| ------ | ------ | -------'
-
-table = [{}, {}]
-has_data = {}
-
-print('#operation,time')
-for l in data:
-    dataset = l.strip().split('\t')
-    for d in range(0, len(dataset)):
-        op, num = dataset[d].split(' ')
-        if not op in table[d]:
-            table[d][op] = []
-        table[d][op] += [float(num)]
-        has_data[op] = True
+SAMPLE = re.compile(r"^([a-z0-9_]+) ([0-9]+(?:\.[0-9]+)?)$")
 
 
-for c in outputOrder:
-    if c in has_data:
-        sys.stdout.write(op_str[c])
-        for d in table:
-            mean = numpy.mean(d[c])
-            err = numpy.std(d[c])
-            x = filter_outliers(d[c], mean, err)
-            sys.stdout.write("\t%s\t%s\t%s" % (numpy.mean(x), numpy.min(x), numpy.max(x)))
-        print("")
+def read_samples(path):
+    samples = {}
+    with open(path) as source:
+        for line in source:
+            match = SAMPLE.fullmatch(line.strip())
+            if match and match[1] in OPERATIONS:
+                samples.setdefault(match[1], []).append(float(match[2]))
+    return samples
 
-    # op = op_str[nums[0]]
 
-    # for i in range(1, len(nums)):
-        
-    # x = map(lambda x: float(x), nums[1].strip().split(' '))
-    # y = map(lambda x: float(x), nums[2].strip().split(' '))
-    # mean_x = numpy.mean(x)
-    # err_x = numpy.std(x)
-    # mean_y = numpy.mean(y)
-    # err_y = numpy.std(y)
-    # fixed_x = fixed_y = ""
+def summarize(values):
+    mean = statistics.mean(values)
+    deviation = statistics.pstdev(values)
+    # Constant samples (including a single FAST sample) are all valid.
+    filtered = [v for v in values if abs(v - mean) <= 2 * deviation]
+    return statistics.mean(filtered), min(filtered), max(filtered)
 
-    # x2 = filter_outliers(x, mean_x, err_x)
-    # y2 = filter_outliers(y, mean_y, err_y)
-    # if x != x2:
-    #     fixed_x = "*" * abs(len(x) - len(x2))
-    #     mean_x = numpy.mean(x2)
-    #     err_x = numpy.std(x2)
-    # if y != y2:
-    #     fixed_y = "*" * abs(len(y) - len(y2))
-    #     mean_y = numpy.mean(y2)
-    #     err_y = numpy.std(y2)
 
-    # print "%s, %s, %s, %s", op, mean_x, mean_x - err_x, mean_x + err_x
-    # # u_x = uncertainties.ufloat(mean_x, err_x)
-    # # u_y = uncertainties.ufloat(mean_y, err_y)
-    # # delta = u_y/u_x
-    # # print "%s | %s%s | %s%s | %sx" % (op, u_x, fixed_x, u_y, fixed_y, delta)
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(f"Usage: {sys.argv[0]} <goofys timings> <comparison timings>")
+    tables = [read_samples(path) for path in sys.argv[1:]]
+    if not all(tables):
+        sys.exit("No benchmark timing samples found")
+    if tables[0].keys() != tables[1].keys():
+        sys.exit("The two files contain different benchmark operations")
+    print("#operation,time")
+    for operation, label in OPERATIONS.items():
+        if operation in tables[0]:
+            columns = [label]
+            for table in tables:
+                columns.extend(str(value) for value in summarize(table[operation]))
+            print("\t".join(columns))
+
+
+if __name__ == "__main__":
+    main()

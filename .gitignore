@@ -7,3 +7,4 @@ s3proxy.jar
 /mnt
 /.tools/
 /dist/**
+/bench/results/

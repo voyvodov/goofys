@@ -1,173 +1,150 @@
 #!/bin/bash
+set -euo pipefail
 
-set -o errexit
-set -o nounset
-set -o pipefail
+: "${BUCKET:=goofys-bench}"
+: "${GOOFYS_BUCKET:=$BUCKET}"
+: "${FAST:=false}"
+: "${CACHE:=false}"
+: "${ENDPOINT:=http://rustfs:9000}"
+: "${AWS_ACCESS_KEY_ID:=${RUSTFS_ACCESS_KEY:-rustfsadmin}}"
+: "${AWS_SECRET_ACCESS_KEY:=${RUSTFS_SECRET_KEY:-rustfsadmin}}"
+: "${AWS_DEFAULT_REGION:=us-east-1}"
+: "${PROG:=s3fs}"
 
-: ${BUCKET:="goofys-bench"}
-: ${GOOFYS_BUCKET:="$BUCKET"}
-: ${FAST:="false"}
-: ${CACHE:="false"}
-: ${ENDPOINT:="http://s3-us-west-2.amazonaws.com/"}
-: ${AWS_ACCESS_KEY_ID:=""}
-: ${AWS_SECRET_ACCESS_KEY:=""}
-: ${PROG:="s3fs"}
+if [ $# -gt 1 ]; then
+    echo "Usage: $0 [create|create_parallel|io|ls|find|cleanup]" >&2
+    exit 1
+fi
+t=${1:-}
 
-if [ $# = 1 ]; then
-    t=$1
-else
-    t=
+dir=$(cd "$(dirname "$0")" && pwd)
+RESULTS_DIR=${RESULTS_DIR:-"$dir/results"}
+mkdir -p "$RESULTS_DIR" /tmp/cache
+RESULTS_DIR=$(cd "$RESULTS_DIR" && pwd)
+export MOUNT_LOG="$RESULTS_DIR/mount.log"
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+export AWS_EC2_METADATA_DISABLED=true
+export BUCKET ENDPOINT
+
+workdir=$(mktemp -d)
+mnt="$workdir/bench-mnt"
+mkdir "$mnt"
+cleanup() {
+    if mountpoint -q "$mnt"; then
+        fusermount -u "$mnt" || true
+    fi
+    rm -f "$workdir/passwd-s3fs"
+    rmdir "$mnt" "$workdir" || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+S3FS_CACHE=""
+GCSFUSE_CACHE=""
+GOOFYS_CACHE=""
+if [ "$CACHE" = true ]; then
+    S3FS_CACHE="-ouse_cache=/tmp/cache"
+    GOOFYS_CACHE="--cache /tmp/cache -o allow_other"
 fi
 
-dir=$(dirname $0)
-
-mkdir bench-mnt
-
-S3FS_CACHE="-ouse_cache=/tmp/cache"
-GCSFUSE_CACHE="" # by default performs caching
-GOOFYS_CACHE="--cache /tmp/cache -o allow_other"
-
-if [ "$CACHE" == "false" ]; then
-    S3FS_CACHE=""
-    GOOFYS_CACHE=""
-fi
-
-S3FS_ENDPOINT="-ourl=$ENDPOINT"
+printf '%s:%s\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" > "$workdir/passwd-s3fs"
+chmod 0600 "$workdir/passwd-s3fs"
+S3FS_ENDPOINT="-ourl=$ENDPOINT -ouse_path_request_style -opasswd_file=$workdir/passwd-s3fs"
 GOOFYS_ENDPOINT="--endpoint $ENDPOINT"
 
-if test "${AWS_ACCESS_KEY_ID}" = "" && echo "${ENDPOINT}" | fgrep -q amazonaws.com; then
-    S3FS_ENDPOINT="${S3FS_ENDPOINT} -oiam_role=auto"
-else
-    echo "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" > /etc/passwd-s3fs
-    chmod 0400 /etc/passwd-s3fs
-    S3FS_ENDPOINT="${S3FS_ENDPOINT} -ouse_path_request_style -osigv2"
-    # s3proxy is broken https://github.com/andrewgaul/s3proxy/issues/240
-    #GOOFYS_ENDPOINT="${GOOFYS_ENDPOINT} --cheap"
-fi
-
-if [ -f /usr/local/bin/blobfuse ]; then
+# Keep the separate Azure and GCS benchmark images usable.
+if command -v blobfuse >/dev/null; then
     export AZURE_STORAGE_ACCESS_KEY=${AZURE_STORAGE_KEY}
-    PROG="blobfuse"
-    GOOFYS_BUCKET="wasb://${BUCKET}"
+    PROG=blobfuse
+    GOOFYS_BUCKET="wasb://$BUCKET"
+    GOOFYS_ENDPOINT=""
+fi
+if command -v gcsfuse >/dev/null; then
+    PROG=gcsfuse
+    GOOFYS_BUCKET="gs://$BUCKET"
     GOOFYS_ENDPOINT=""
 fi
 
-if [ -f /root/go/bin/gcsfuse ]; then
-  PROG="gcsfuse"
-  GOOFYS_BUCKET="gs://${BUCKET}"
-  GOOFYS_ENDPOINT=""
+if [ "$PROG" = s3fs ] || [ "$PROG" = cat ] || [ "$PROG" = goofys-v0.26.2 ]; then
+    ready=false
+    for ((attempt=0; attempt<60; attempt++)); do
+        if curl --fail --silent --max-time 2 "${ENDPOINT%/}/health/ready" >/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    if [ "$ready" != true ]; then
+        echo "RustFS did not become ready at $ENDPOINT" >&2
+        exit 1
+    fi
+    if ! aws --endpoint-url "$ENDPOINT" s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
+        aws --endpoint-url "$ENDPOINT" s3api create-bucket --bucket "$BUCKET"
+    fi
 fi
 
-rm -f $dir/bench.goofys $dir/bench.$PROG $dir/bench.png $dir/bench-cached.png
-
-export BUCKET
-export ENDPOINT
-
-S3FS="s3fs -f -ostat_cache_expire=1 ${S3FS_CACHE} ${S3FS_ENDPOINT} $BUCKET bench-mnt"
-GOOFYS="goofys -f --attr-cache-ttl 1s ${GOOFYS_CACHE} ${GOOFYS_ENDPOINT} ${GOOFYS_BUCKET} bench-mnt"
-BLOBFUSE="blobfuse bench-mnt --container-name=$BUCKET --tmp-path=/tmp/cache"
-GCSFUSE="gcsfuse --temp-dir /tmp/cache --foreground $GCSFUSE_CACHE $BUCKET bench-mnt"
-LOCAL="cat"
+rm -f "$RESULTS_DIR/bench.goofys" "$RESULTS_DIR/bench.$PROG" \
+    "$RESULTS_DIR/bench.data" "$RESULTS_DIR/bench.png" "$RESULTS_DIR/bench-cached.png"
 
 iter=10
-if [ "$FAST" != "false" ]; then
+if [ "$FAST" != false ]; then
     iter=1
 fi
 
-function cleanup {
-    $GOOFYS >/dev/null &
-    PID=$!
-
-    sleep 5
-
-    for f in $dir/bench.goofys $dir/bench.$PROG $dir/bench.data $dir/bench.png $dir/bench-cached.png; do
-	if [ -e $f ]; then
-	    cp $f bench-mnt/
-	fi
-    done
-
-    kill $PID
-    fusermount -u bench-mnt || true
-    sleep 1
-    rmdir bench-mnt
-}
-trap cleanup EXIT
-
-for fs in $PROG goofys; do
-    if [ "$fs" == "-" ]; then
-	continue
+for fs in "$PROG" goofys; do
+    if mountpoint -q "$mnt"; then
+        echo "$mnt is still mounted" >&2
+        exit 1
     fi
-
-    if mountpoint -q bench-mnt; then
-	echo "bench-mnt is still mounted"
-	exit 1
-    fi
-
-    case $fs in
-        s3fs)
-            FS=$S3FS
-            CREATE_FS=$FS
-            ;;
-        goofys)
-            FS=$GOOFYS
-            CREATE_FS=$FS
-            ;;
-	blobfuse)
-	    FS=$BLOBFUSE
-	    CREATE_FS=$FS
-	    ;;
-        gcsfuse)
-            FS=$GCSFUSE
-            CREATE_FS=$FS
-            ;;
-        cat)
-            FS=$LOCAL
-            CREATE_FS=$FS
-            ;;
+    case "$fs" in
+        s3fs) FS="s3fs -f -ostat_cache_expire=1 $S3FS_CACHE $S3FS_ENDPOINT $BUCKET $mnt" ;;
+        goofys) FS="goofys -f --attr-cache-ttl 1s $GOOFYS_CACHE $GOOFYS_ENDPOINT $GOOFYS_BUCKET $mnt" ;;
+        goofys-v0.26.2) FS="goofys-v0.26.2 -f --stat-cache-ttl 1s --type-cache-ttl 1s --readdirplus $GOOFYS_CACHE $GOOFYS_ENDPOINT $GOOFYS_BUCKET $mnt" ;;
+        blobfuse) FS="blobfuse $mnt --container-name=$BUCKET --tmp-path=/tmp/cache" ;;
+        gcsfuse) FS="gcsfuse --temp-dir /tmp/cache --foreground $GCSFUSE_CACHE $BUCKET $mnt" ;;
+        cat) FS=cat ;;
+        *) echo "Unknown benchmark program: $fs" >&2; exit 1 ;;
     esac
 
-    if [ -e $dir/bench.$fs ]; then
-	rm $dir/bench.$fs
-    fi
-
-    if [ "$t" = "" ]; then
+    run() {
+        "$dir/bench.sh" "$FS" "$mnt" "$1" 2>&1 | tee -a "$RESULTS_DIR/bench.$fs"
+    }
+    if [ -z "$t" ]; then
         for tt in create create_parallel io; do
-            $dir/bench.sh "$FS" bench-mnt $tt |& tee -a $dir/bench.$fs
-            $dir/bench.sh "$FS" bench-mnt cleanup |& tee -a $dir/bench.$fs
+            run "$tt"
+            run cleanup
         done
-
-        $dir/bench.sh "$CREATE_FS"  bench-mnt ls_create
-
-        for i in $(seq 1 $iter); do
-            $dir/bench.sh "$FS" bench-mnt ls_ls |& tee -a $dir/bench.$fs
+        run ls_create
+        for ((i=0; i<iter; i++)); do
+            run ls_ls
         done
-
-        $dir/bench.sh "$FS" bench-mnt ls_rm
-
-        $dir/bench.sh "$CREATE_FS" bench-mnt find_create |& tee -a $dir/bench.$fs
-        $dir/bench.sh "$FS" bench-mnt find_find |& tee -a $dir/bench.$fs
-        $dir/bench.sh "$FS" bench-mnt cleanup |& tee -a $dir/bench.$fs
+        run ls_rm
+        run find_create
+        run find_find
+        run cleanup
+    elif [ "$t" = find ]; then
+        run find_create
+        run find_find
+        run cleanup
     else
-        if [ "$t" = "find" ]; then
-            $dir/bench.sh "$CREATE_FS" bench-mnt find_create |& tee -a $dir/bench.$fs
-            $dir/bench.sh "$FS" bench-mnt find_find |& tee -a $dir/bench.$fs
-            $dir/bench.sh "$FS" bench-mnt cleanup |& tee -a $dir/bench.$fs
-	elif [ "$t" = "cleanup" ]; then
-            $dir/bench.sh "$FS" bench-mnt cleanup |& tee -a $dir/bench.$fs
-        else
-            $dir/bench.sh "$FS" bench-mnt $t |& tee $dir/bench.$fs
-        fi
+        run "$t"
     fi
 done
 
-$dir/bench_format.py <(paste $dir/bench.goofys $dir/bench.$PROG) > $dir/bench.data
-
-if [ "$CACHE" = "true" ]; then
-    gnuplot -c $dir/bench_graph.gnuplot $dir/bench.data $dir/bench-cached.png \
-	    'goofys+catfs' $PROG && \
-	convert -rotate 90 $dir/bench-cached.png $dir/bench-cached.png
-else
-    gnuplot -c $dir/bench_graph.gnuplot $dir/bench.data $dir/bench.png goofys $PROG \
-	&& convert -rotate 90 $dir/bench.png $dir/bench.png
+if [ "$t" != cleanup ]; then
+    python3 "$dir/bench_format.py" "$RESULTS_DIR/bench.goofys" "$RESULTS_DIR/bench.$PROG" \
+        > "$RESULTS_DIR/bench.data"
 fi
-
+# The historical graph groups all nine operations and needs the full suite.
+if [ -z "$t" ]; then
+    label=goofys
+    graph="$RESULTS_DIR/bench.png"
+    if [ "$CACHE" = true ]; then
+        label=goofys+catfs
+        graph="$RESULTS_DIR/bench-cached.png"
+    fi
+    gnuplot -c "$dir/bench_graph.gnuplot" "$RESULTS_DIR/bench.data" "$graph" "$label" "$PROG"
+    convert -rotate 90 "$graph" "$graph"
+fi
+printf 'Benchmark results: %s\n' "$RESULTS_DIR"
