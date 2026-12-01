@@ -62,8 +62,6 @@ type S3Backend struct {
 	prevGetPrintTime time.Time
 }
 
-const s3PricePer1kGet = 0.0004
-
 func NewS3(bucket string, flags *FlagStorage, config *S3Config) (*S3Backend, error) {
 	awsConfig, err := config.ToAwsConfig(flags)
 	if err != nil {
@@ -792,13 +790,11 @@ func (s *S3Backend) updateGetStats(size uint64) {
 		s.getStatsLock.Unlock()
 		atomic.StoreUint64(&s.prevGetPrintCnt, getCnt)
 
-		cost := float64(getCnt) / 1000 * s3PricePer1kGet
 		log.Infof("S3: GET stats: req=%v avg_size=%.3fMiB"+
-			" total_cost=$%.3f avg_cost=$%.3f/GiB",
+			" total_size=%.3fMiB",
 			getCnt,
 			float64(getBytes)/float64(getCnt*1024*1024),
-			cost,
-			cost/float64(getBytes)/1024/1024/1024)
+			float64(getBytes)/1024/1024)
 	} else {
 		s.getStatsLock.Unlock()
 	}
