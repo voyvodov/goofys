@@ -230,15 +230,15 @@ func (s *S3Backend) detectBucketLocationByHEAD() (err error, isAws bool) {
 	return
 }
 
-func (s *S3Backend) testBucket(key string) (err error) {
-	_, err = s.HeadBlob(&HeadBlobInput{Key: key})
-	if err != nil {
-		if err == syscall.ENOENT {
-			err = nil
-		}
+func (s *S3Backend) testBucket() error {
+	// Validate the bucket independently of the mount prefix, without listing
+	// objects or confusing a missing object with a missing bucket.
+	_, err := s.HeadBucket(&s3.HeadBucketInput{Bucket: &s.bucket})
+	err = mapAwsError(err)
+	if err == syscall.ENOENT || err == syscall.ENXIO {
+		return fmt.Errorf("bucket %v does not exist", s.bucket)
 	}
-
-	return
+	return err
 }
 
 func (s *S3Backend) fallbackV2Signer() (err error) {
@@ -275,7 +275,7 @@ func (s *S3Backend) Init(key string) error {
 	}
 
 	// try again with the credential to make sure
-	err = s.testBucket(key)
+	err = s.testBucket()
 	if err != nil {
 		if !isAws {
 			// EMC returns 403 because it doesn't support v4 signing
@@ -286,7 +286,7 @@ func (s *S3Backend) Init(key string) error {
 				if err != nil {
 					return err
 				}
-				err = s.testBucket(key)
+				err = s.testBucket()
 			}
 		}
 
