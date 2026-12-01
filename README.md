@@ -137,10 +137,10 @@ entries can keep the count above the target. The limit does not bound listing
 metadata, data buffers, or total process memory. Invalidation passes above the
 target normally log `inode cache: observed=... limit=... invalidated=...` at INFO.
 
-Send `kill -HUP <pid>` to log `Current state: <json>` at INFO. The JSON is compact
+Send `kill -USR1 <pid>` to log `Current state: <json>` at INFO. The JSON is compact
 and occupies one log line; it includes the live tree's inode count, goroutine
-count, and Go heap statistics. SIGHUP keeps the mount running. SIGUSR1 reports
-node counts and requests memory reclamation.
+count, and Go heap statistics. SIGUSR1 and SIGHUP keeps the mount running. SIGHUP reports
+node counts and tries to evict nodes.
 
 `--pprof-addr localhost:6060` enables Go profiling under `/debug/pprof/` and a
 plain inode count at `/debug/inodes`.

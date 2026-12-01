@@ -238,6 +238,7 @@ func RandStringBytesMaskImprSrc(n int) string {
 }
 
 func (fs *Goofys) SigUsr1() {
+	log.Infof("Currently hold %v inodes", fs.InodeCount())
 	ctx := context.Background()
 	fs.evictInodes(ctx)
 }
