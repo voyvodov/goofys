@@ -17,10 +17,10 @@ import (
 	"github.com/voyvodov/goofys/internal"
 )
 
-func TestSIGHUPLogsStateDump(t *testing.T) {
-	if os.Getenv("GOOFYS_TEST_SIGHUP") == "1" {
+func TestSIGUSR1LogsStateDump(t *testing.T) {
+	if os.Getenv("GOOFYS_TEST_SIGUSR1") == "1" {
 		registerSIGINTHandler(&internal.Goofys{}, &common.FlagStorage{})
-		if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
 			t.Fatal(err)
 		}
 		// Keep the signal handler alive until the parent has read both dumps.
@@ -32,8 +32,8 @@ func TestSIGHUPLogsStateDump(t *testing.T) {
 	directory := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSIGHUPLogsStateDump$")
-	cmd.Env = append(os.Environ(), "GOOFYS_TEST_SIGHUP=1", "TMPDIR="+directory)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSIGUSR1LogsStateDump$")
+	cmd.Env = append(os.Environ(), "GOOFYS_TEST_SIGUSR1=1", "TMPDIR="+directory)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	stderr, err := cmd.StderrPipe()
@@ -57,12 +57,12 @@ func TestSIGHUPLogsStateDump(t *testing.T) {
 	scanner := bufio.NewScanner(stderr)
 	for i := 0; i < 2; i++ {
 		if i != 0 {
-			if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+			if err := cmd.Process.Signal(syscall.SIGUSR1); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if !scanner.Scan() {
-			t.Fatalf("missing SIGHUP log %d: %v", i+1, scanner.Err())
+			t.Fatalf("missing SIGUSR1 log %d: %v", i+1, scanner.Err())
 		}
 		prefix, payload, ok := strings.Cut(scanner.Text(), "Current state: ")
 		if !ok || !strings.Contains(prefix, "main.INFO ") {
@@ -73,7 +73,7 @@ func TestSIGHUPLogsStateDump(t *testing.T) {
 			InodeCount *int      `json:"inode_count"`
 		}
 		if err := json.Unmarshal([]byte(payload), &state); err != nil {
-			t.Fatalf("SIGHUP dump %d in log: %v", i+1, err)
+			t.Fatalf("SIGUSR1 dump %d in log: %v", i+1, err)
 		}
 		if state.CapturedAt.IsZero() || state.InodeCount == nil || *state.InodeCount != 0 {
 			t.Fatalf("invalid state dump: %+v", state)
@@ -83,7 +83,7 @@ func TestSIGHUPLogsStateDump(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := cmd.Wait(); err != nil {
-		t.Fatalf("SIGHUP subprocess failed: %v", err)
+		t.Fatalf("SIGUSR1 subprocess failed: %v", err)
 	}
 	if bytes.Contains(stdout.Bytes(), []byte("captured_at")) {
 		t.Fatalf("state dump leaked to stdout: %q", stdout.Bytes())

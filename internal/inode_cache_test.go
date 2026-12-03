@@ -1,11 +1,14 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -13,6 +16,7 @@ import (
 
 	gofs "github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/sirupsen/logrus"
 	. "github.com/voyvodov/goofys/api/common"
 )
 
@@ -123,40 +127,48 @@ func TestInodeEvictionOldestFirstAndKernelOwnsForget(t *testing.T) {
 }
 
 func TestInodeEvictionProtectsActiveAndMountedNodes(t *testing.T) {
-	var notified []string
-	fs := evictionFS(func(_ uint64, name string) fuse.Status {
-		notified = append(notified, name)
-		return fuse.OK
-	}, "file", "dir/", "parent/child", "idle/")
-	file, _ := lookupForEviction(t, fs, 1, "file", time.Hour)
-	fh, _, code := file.Open(testContext(), 0)
-	if code != 0 {
-		t.Fatal(code)
-	}
-	defer fh.(*FileHandle).Release(testContext())
-	file.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
-	dir, dirID := lookupForEviction(t, fs, 1, "dir", time.Hour)
-	var opened fuse.OpenOut
-	if code := fs.raw.OpenDir(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: dirID}}, &opened); code != 0 {
-		t.Fatal(code)
-	}
-	defer fs.raw.ReleaseDir(&fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: dirID}, Fh: opened.Fh})
-	dir.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
-	parent, parentID := lookupForEviction(t, fs, 1, "parent", time.Hour)
-	lookupForEviction(t, fs, parentID, "child", 0)
-	parent.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
-	lookupForEviction(t, fs, 1, "idle", time.Hour)
-	fs.Mount(&Mount{name: "mount/path", cloud: fs.root.dir.cloud})
-	anchor := fs.root.findPath("mount/path")
-	anchor.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
-	if dir.dirHandles.Load() != 1 {
-		t.Fatal("unread open directory was not tracked")
-	}
-	if code := fs.evictInodes(context.Background()); code != 0 {
-		t.Fatal(code)
-	}
-	if !reflect.DeepEqual(notified, []string{"idle"}) {
-		t.Fatalf("invalidated active or mounted nodes: %v", notified)
+	for _, ttlOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ttlOnly=%t", ttlOnly), func(t *testing.T) {
+			var notified []string
+			fs := evictionFS(func(_ uint64, name string) fuse.Status {
+				notified = append(notified, name)
+				return fuse.OK
+			}, "file", "dir/", "parent/child", "idle/")
+			if ttlOnly {
+				fs.flags.InodeCacheLimit = 0
+				fs.flags.InodeCacheTTL = 30 * time.Minute
+			}
+			file, _ := lookupForEviction(t, fs, 1, "file", time.Hour)
+			fh, _, code := file.Open(testContext(), 0)
+			if code != 0 {
+				t.Fatal(code)
+			}
+			defer fh.(*FileHandle).Release(testContext())
+			file.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
+			dir, dirID := lookupForEviction(t, fs, 1, "dir", time.Hour)
+			var opened fuse.OpenOut
+			if code := fs.raw.OpenDir(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: dirID}}, &opened); code != 0 {
+				t.Fatal(code)
+			}
+			defer fs.raw.ReleaseDir(&fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: dirID}, Fh: opened.Fh})
+			dir.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
+			parent, parentID := lookupForEviction(t, fs, 1, "parent", time.Hour)
+			lookupForEviction(t, fs, parentID, "child", 0)
+			parent.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
+			lookupForEviction(t, fs, 1, "idle", time.Hour)
+			fs.Mount(&Mount{name: "mount/path", cloud: fs.root.dir.cloud})
+			anchor := fs.root.findPath("mount/path")
+			anchor.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
+			if dir.dirHandles.Load() != 1 {
+				t.Fatal("unread open directory was not tracked")
+			}
+			if code := fs.evictInodes(context.Background()); code != 0 {
+				t.Fatal(code)
+			}
+			if !reflect.DeepEqual(notified, []string{"idle"}) {
+				t.Fatalf("invalidated active or mounted nodes: %v", notified)
+			}
+		})
 	}
 }
 
@@ -190,34 +202,42 @@ func TestInodeEvictionRechecksActivityAndStopsOnCancel(t *testing.T) {
 }
 
 func TestInodeEvictionWorkerLifecycle(t *testing.T) {
-	for _, status := range []fuse.Status{fuse.OK, fuse.ENOSYS} {
-		t.Run(status.String(), func(t *testing.T) {
-			calls := make(chan struct{}, 10)
-			fs := evictionFS(func(_ uint64, _ string) fuse.Status {
-				calls <- struct{}{}
-				return status
-			}, "file")
-			fs.flags.InodeEvictionInterval = 5 * time.Millisecond
-			lookupForEviction(t, fs, 1, "file", time.Hour)
-			fs.startInodeEviction()
-			defer fs.Destroy()
-			select {
-			case <-calls:
-			case <-time.After(5 * time.Second):
-				t.Fatal("periodic eviction did not run")
-			}
-			if status == fuse.ENOSYS {
-				select {
-				case <-fs.evictionDone:
-				case <-time.After(5 * time.Second):
-					t.Fatal("unsupported notification did not stop worker")
-				}
-			}
-			fs.Destroy()
-			select {
-			case <-fs.evictionDone:
-			default:
-				t.Fatal("Destroy returned before worker stopped")
+	for _, ttlOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ttlOnly=%t", ttlOnly), func(t *testing.T) {
+			for _, status := range []fuse.Status{fuse.OK, fuse.ENOSYS} {
+				t.Run(status.String(), func(t *testing.T) {
+					calls := make(chan struct{}, 10)
+					fs := evictionFS(func(_ uint64, _ string) fuse.Status {
+						calls <- struct{}{}
+						return status
+					}, "file")
+					if ttlOnly {
+						fs.flags.InodeCacheLimit = 0
+						fs.flags.InodeCacheTTL = time.Minute
+					}
+					fs.flags.InodeEvictionInterval = 5 * time.Millisecond
+					lookupForEviction(t, fs, 1, "file", time.Hour)
+					fs.startInodeEviction()
+					defer fs.Destroy()
+					select {
+					case <-calls:
+					case <-time.After(5 * time.Second):
+						t.Fatal("periodic eviction did not run")
+					}
+					if status == fuse.ENOSYS {
+						select {
+						case <-fs.evictionDone:
+						case <-time.After(5 * time.Second):
+							t.Fatal("unsupported notification did not stop worker")
+						}
+					}
+					fs.Destroy()
+					select {
+					case <-fs.evictionDone:
+					default:
+						t.Fatal("Destroy returned before worker stopped")
+					}
+				})
 			}
 		})
 	}
@@ -325,4 +345,227 @@ func TestMountedInodeEviction(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestInodeTTLAndCountPolicies(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		limit         uint64
+		ttl, interval time.Duration
+		ages          []time.Duration
+		want          []string
+	}{
+		{"ttl only", 0, 2 * time.Hour, time.Minute, []time.Duration{3 * time.Hour, time.Hour}, []string{"entry-0"}},
+		{"ttl below count limit", 100, 2 * time.Hour, time.Minute, []time.Duration{3 * time.Hour, time.Hour}, []string{"entry-0"}},
+		{"count above limit without expired entries", 2, 4 * time.Hour, time.Minute, []time.Duration{3 * time.Hour, 2 * time.Hour, time.Hour}, []string{"entry-0", "entry-1"}},
+		{"ttl and count combined", 3, 2 * time.Hour, time.Minute, []time.Duration{4 * time.Hour, 3 * time.Hour, 90 * time.Minute, 80 * time.Minute, 10 * time.Second}, []string{"entry-0", "entry-1", "entry-2"}},
+		{"ttl exceeds count excess", 5, 2 * time.Hour, time.Minute, []time.Duration{4 * time.Hour, 3 * time.Hour, 90 * time.Minute, 80 * time.Minute, 10 * time.Second}, []string{"entry-0", "entry-1"}},
+		{"ttl shorter than cleanup interval", 0, 30 * time.Second, 5 * time.Minute, []time.Duration{time.Minute, 10 * time.Second}, []string{"entry-0"}},
+		{"no expired entries", 0, 2 * time.Hour, time.Minute, []time.Duration{time.Hour, 10 * time.Second}, nil},
+		{"both disabled", 0, 0, time.Minute, []time.Duration{3 * time.Hour}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var notified []string
+			var names []string
+			for i := range tc.ages {
+				names = append(names, fmt.Sprintf("entry-%d", i))
+			}
+			fs := evictionFS(func(_ uint64, name string) fuse.Status { notified = append(notified, name); return fuse.OK }, names...)
+			fs.flags.InodeCacheLimit, fs.flags.InodeCacheTTL, fs.flags.InodeEvictionInterval = tc.limit, tc.ttl, tc.interval
+			for i, name := range names {
+				lookupForEviction(t, fs, 1, name, tc.ages[i])
+			}
+			if code := fs.evictInodes(context.Background()); code != 0 {
+				t.Fatal(code)
+			}
+			sort.Strings(notified)
+			if !reflect.DeepEqual(notified, tc.want) {
+				t.Fatalf("notifications=%v; want %v", notified, tc.want)
+			}
+		})
+	}
+}
+
+func TestInodeTTLTracksAccessSeparatelyFromNotifications(t *testing.T) {
+	calls := 0
+	fs := evictionFS(func(_ uint64, _ string) fuse.Status { calls++; return fuse.OK }, "file")
+	fs.flags.InodeCacheLimit = 0
+	fs.flags.InodeCacheTTL = time.Hour
+	child, _ := lookupForEviction(t, fs, 1, "file", 3*time.Hour)
+	lastAccess := child.lastUsed.Load()
+	if code := fs.evictInodes(context.Background()); code != 0 || calls != 1 {
+		t.Fatalf("initial expiry: code=%v calls=%d", code, calls)
+	}
+	if child.lastUsed.Load() != lastAccess {
+		t.Fatal("notification refreshed last access")
+	}
+	if code := fs.evictInodes(context.Background()); code != 0 || calls != 1 {
+		t.Fatalf("notification retried before interval: code=%v calls=%d", code, calls)
+	}
+	// The TTL remains expired even though a previous notification is newer than
+	// the last access. Once the retry interval elapses, notify the pinned entry.
+	child.lastNotify.Store(time.Now().Add(-2 * fs.flags.InodeEvictionInterval).UnixNano())
+	if code := fs.evictInodes(context.Background()); code != 0 || calls != 2 {
+		t.Fatalf("expired pinned entry not retried: code=%v calls=%d", code, calls)
+	}
+	if code := child.Getattr(testContext(), nil, &fuse.AttrOut{}); code != 0 {
+		t.Fatal(code)
+	}
+	child.lastNotify.Store(0)
+	if code := fs.evictInodes(context.Background()); code != 0 || calls != 2 {
+		t.Fatalf("recent access did not refresh TTL: code=%v calls=%d", code, calls)
+	}
+}
+
+func TestInodeTTLStopsOnAccessAndCancellation(t *testing.T) {
+	for _, cancelPass := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancelPass), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var children []*Inode
+			calls := 0
+			fs := evictionFS(func(_ uint64, name string) fuse.Status {
+				calls++
+				if cancelPass {
+					cancel()
+				} else {
+					for _, child := range children {
+						if *child.Name != name {
+							child.recordAccess()
+						}
+					}
+				}
+				return fuse.OK
+			}, "first", "second", "third")
+			fs.flags.InodeCacheLimit = 0
+			fs.flags.InodeCacheTTL = time.Hour
+			for _, name := range []string{"first", "second", "third"} {
+				child, _ := lookupForEviction(t, fs, 1, name, 2*time.Hour)
+				children = append(children, child)
+			}
+			if code := fs.evictInodes(ctx); code != 0 || calls != 1 {
+				t.Fatalf("code=%v calls=%d; want one notification", code, calls)
+			}
+		})
+	}
+}
+
+func TestInodeTTLFailureDoesNotConsumeCountQuota(t *testing.T) {
+	var notified []string
+	fs := evictionFS(func(_ uint64, name string) fuse.Status {
+		notified = append(notified, name)
+		if name == "expired" {
+			return fuse.EIO
+		}
+		return fuse.OK
+	}, "expired", "old", "young")
+	fs.flags.InodeCacheLimit = 2
+	fs.flags.InodeCacheTTL = time.Hour
+	failed, _ := lookupForEviction(t, fs, 1, "expired", 2*time.Hour)
+	lookupForEviction(t, fs, 1, "old", 30*time.Minute)
+	lookupForEviction(t, fs, 1, "young", 20*time.Minute)
+	if code := fs.evictInodes(context.Background()); code != syscall.EIO {
+		t.Fatalf("code=%v; want EIO", code)
+	}
+	sort.Strings(notified)
+	if !reflect.DeepEqual(notified, []string{"expired", "old", "young"}) || failed.lastNotify.Load() != 0 {
+		t.Fatalf("failed TTL notification consumed count quota: %v", notified)
+	}
+}
+
+func TestMountedInodeTTL(t *testing.T) {
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		t.Skip("/dev/fuse is unavailable")
+	}
+	fs := evictionFS(nil, "idle", "held", "dir/child")
+	fs.flags.InodeCacheLimit = 0
+	fs.flags.InodeCacheTTL = 30 * time.Millisecond
+	fs.flags.InodeEvictionInterval = 10 * time.Millisecond
+	point := t.TempDir()
+	server, err := fs.MountServer(point)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := server.Unmount(); err != nil {
+			t.Error(err)
+		}
+		server.Wait()
+		fs.Destroy()
+	}()
+	held, err := os.Open(filepath.Join(point, "held"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	for _, name := range []string{"idle", "dir/child"} {
+		if _, err := os.Stat(filepath.Join(point, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitCount := func(want int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			if count := fs.InodeCount(); count == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("TTL cleanup retained %d nodes; want %d", fs.InodeCount(), want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	// Children are forgotten before their directory becomes eligible. The
+	// open file remains protected even after its TTL expires.
+	waitCount(2)
+	if _, err := held.Stat(); err != nil {
+		t.Fatal(err)
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitCount(1)
+}
+
+func TestInodeCleanupStartupLogs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit uint64
+		ttl   time.Duration
+		want  []string
+	}{
+		{"disabled", 0, 0, nil},
+		{"LRU only", 100, 0, []string{"inode cache: LRU cleanup enabled limit=100 interval=1h0m0s"}},
+		{"TTL only", 0, 10 * time.Minute, []string{"inode cache: TTL cleanup enabled ttl=10m0s interval=1h0m0s"}},
+		{"both", 100, 10 * time.Minute, []string{"inode cache: LRU cleanup enabled limit=100 interval=1h0m0s", "inode cache: TTL cleanup enabled ttl=10m0s interval=1h0m0s"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			oldOutput, oldLevel := fuseLog.Out, fuseLog.GetLevel()
+			fuseLog.SetOutput(&output)
+			fuseLog.SetLevel(logrus.InfoLevel)
+			defer func() { fuseLog.SetOutput(oldOutput); fuseLog.SetLevel(oldLevel) }()
+			fs := evictionFS(nil)
+			fs.flags.InodeCacheLimit, fs.flags.InodeCacheTTL, fs.flags.InodeEvictionInterval = tc.limit, tc.ttl, time.Hour
+			fs.startInodeEviction()
+			fs.startInodeEviction() // Starting twice must not log or launch two workers.
+			fs.Destroy()
+			got := strings.TrimSpace(output.String())
+			if len(tc.want) == 0 {
+				if got != "" {
+					t.Fatalf("disabled cleanup logged startup: %s", got)
+				}
+				return
+			}
+			lines := strings.Split(got, "\n")
+			if len(lines) != len(tc.want) {
+				t.Fatalf("startup logs=%q; want %d messages", got, len(tc.want))
+			}
+			for i, want := range tc.want {
+				if !strings.Contains(lines[i], "fuse.INFO "+want) {
+					t.Fatalf("startup log=%q; want INFO %q", lines[i], want)
+				}
+			}
+		})
+	}
 }

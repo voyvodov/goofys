@@ -54,31 +54,74 @@ func (h *evictionCandidates) Pop() any {
 // evictInodes requests invalidation only. It never removes library nodes,
 // changes lookup references, or assumes that a notification caused a FORGET.
 func (fs *Goofys) evictInodes(ctx context.Context) syscall.Errno {
-	limit := fs.flags.InodeCacheLimit
-	if limit == 0 || fs.root == nil {
+	limit, ttl := fs.flags.InodeCacheLimit, fs.flags.InodeCacheTTL
+	if (limit == 0 && ttl == 0) || fs.root == nil {
 		return 0
 	}
 	count := fs.InodeCount()
-	if uint64(count) <= limit {
+	excess := 0
+	if limit != 0 && uint64(count) > limit {
+		excess = count - int(limit)
+	}
+	if excess == 0 && ttl == 0 {
 		return 0
 	}
-	excess := count - int(limit)
-	cutoff := time.Now().Add(-fs.flags.InodeEvictionInterval).UnixNano()
+	now := time.Now()
+	cutoff := now.Add(-fs.flags.InodeEvictionInterval).UnixNano()
+	ttlCutoff := now.Add(-ttl).UnixNano()
+	var firstError syscall.Errno
+	notified, expired := 0, 0
+	notify := func(candidate evictionCandidate) bool {
+		in := candidate.inode
+		if ctx.Err() != nil || in.evictionActivity() != candidate.activity || !in.evictionEligible() {
+			return false
+		}
+		name, parent := in.Parent()
+		if parent == nil || parent.GetChild(name) != &in.Inode {
+			return false
+		}
+		// Do not hold namespaceMu, inode locks, or library locks here:
+		// NotifyEntry can wait for a concurrent FUSE operation to finish.
+		code := parent.NotifyEntry(name)
+		if code == syscall.ENOSYS {
+			firstError = code
+			return false
+		}
+		if code != 0 && code != syscall.ENOENT {
+			if firstError == 0 {
+				firstError = code
+			}
+			return false
+		}
+		// A notification does not constitute access. Remember it separately to
+		// avoid retrying pinned entries more often than the cleanup interval.
+		in.lastNotify.Store(time.Now().UnixNano())
+		notified++
+		return true
+	}
 	candidates := evictionCandidates{}
 	var visit func(*gofs.Inode)
 	visit = func(node *gofs.Inode) {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || firstError == syscall.ENOSYS {
 			return
 		}
 		in := node.Operations().(*Inode)
 		activity := in.evictionActivity()
-		if activity <= cutoff && in.evictionEligible() {
-			candidate := evictionCandidate{in, activity}
-			if len(candidates) < excess {
-				heap.Push(&candidates, candidate)
-			} else if activity < candidates[0].activity {
-				candidates[0] = candidate
-				heap.Fix(&candidates, 0)
+		if in.evictionEligible() {
+			if ttl > 0 && in.lastUsed.Load() <= ttlCutoff && in.lastNotify.Load() <= cutoff {
+				// Expired entries are independent of the count target. Notify them
+				// during traversal rather than buffering an unbounded candidate list.
+				if notify(evictionCandidate{in, activity}) {
+					expired++
+				}
+			} else if excess > 0 && activity <= cutoff {
+				candidate := evictionCandidate{in, activity}
+				if len(candidates) < excess {
+					heap.Push(&candidates, candidate)
+				} else if activity < candidates[0].activity {
+					candidates[0] = candidate
+					heap.Fix(&candidates, 0)
+				}
 			}
 		}
 		if node.IsDir() {
@@ -88,50 +131,43 @@ func (fs *Goofys) evictInodes(ctx context.Context) syscall.Errno {
 		}
 	}
 	visit(&fs.root.Inode)
+	if firstError == syscall.ENOSYS {
+		return firstError
+	}
+	// Successful TTL invalidations also count toward the count target. Keep
+	// only the oldest additional LRU candidates, with no duplicate notification.
+	remaining := max(0, excess-notified)
+	for len(candidates) > remaining {
+		heap.Pop(&candidates)
+	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].activity < candidates[j].activity })
-	var firstError syscall.Errno
-	notified := 0
 	for _, candidate := range candidates {
 		if ctx.Err() != nil {
 			break
 		}
-		in := candidate.inode
-		if in.evictionActivity() != candidate.activity || !in.evictionEligible() {
-			continue
+		notify(candidate)
+		if firstError == syscall.ENOSYS {
+			return firstError
 		}
-		name, parent := in.Parent()
-		if parent == nil || parent.GetChild(name) != &in.Inode {
-			continue
-		}
-		// Do not hold namespaceMu, inode locks, or library locks here:
-		// NotifyEntry can wait for a concurrent FUSE operation to finish.
-		code := parent.NotifyEntry(name)
-		if code == syscall.ENOSYS {
-			return code
-		}
-		if code != 0 && code != syscall.ENOENT {
-			if firstError == 0 {
-				firstError = code
-			}
-			continue
-		}
-		// A pinned dentry may survive invalidation. Rotate past it on the next
-		// pass, rather than repeatedly targeting it and starving other nodes.
-		in.lastNotify.Store(time.Now().UnixNano())
-		notified++
 	}
-	fuseLog.Infof("inode cache: observed=%d limit=%d invalidated=%d", count, limit, notified)
+	fuseLog.Infof("inode cache: observed=%d limit=%d invalidated=%d ttl=%s expired=%d", count, limit, notified, ttl, expired)
 	return firstError
 }
 
 func (fs *Goofys) startInodeEviction() {
-	if fs.flags.InodeCacheLimit == 0 {
+	if fs.flags.InodeCacheLimit == 0 && fs.flags.InodeCacheTTL == 0 {
 		return
 	}
 	fs.evictionMu.Lock()
 	defer fs.evictionMu.Unlock()
 	if fs.evictionCancel != nil {
 		return
+	}
+	if fs.flags.InodeCacheLimit != 0 {
+		fuseLog.Infof("inode cache: LRU cleanup enabled limit=%d interval=%s", fs.flags.InodeCacheLimit, fs.flags.InodeEvictionInterval)
+	}
+	if fs.flags.InodeCacheTTL != 0 {
+		fuseLog.Infof("inode cache: TTL cleanup enabled ttl=%s interval=%s", fs.flags.InodeCacheTTL, fs.flags.InodeEvictionInterval)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	fs.evictionCancel = cancel
