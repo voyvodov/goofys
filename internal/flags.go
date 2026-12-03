@@ -257,18 +257,23 @@ func NewApp() (app *cli.App) {
 
 			cli.DurationFlag{
 				Name:  "attr-cache-ttl",
-				Value: time.Minute,
+				Value: 1 * time.Second,
 				Usage: "How long to cache attributes and directory entries.",
 			},
 			cli.Uint64Flag{
 				Name:  "inode-cache-limit",
 				Value: 0,
-				Usage: "Target maximum number of cached inodes (0 disables eviction).",
+				Usage: "Target maximum number of cached inodes (0 disables count-based cleanup).",
+			},
+			cli.DurationFlag{
+				Name:  "inode-cache-ttl",
+				Value: 0,
+				Usage: "Invalidate idle inodes after this duration (0 disables TTL cleanup).",
 			},
 			cli.DurationFlag{
 				Name:  "inode-eviction-interval",
-				Value: 5 * time.Minute,
-				Usage: "How often to invalidate the oldest idle inode entries above the cache limit.",
+				Value: 30 * time.Minute,
+				Usage: "How often to invalidate idle inode entries above the cache limit or past their TTL.",
 			},
 			cli.DurationFlag{
 				Name:  "http-timeout",
@@ -320,7 +325,7 @@ func NewApp() (app *cli.App) {
 
 	for _, f := range []string{"async-dio", "async-reads", "no-readdirplus", "cheap", "block-read-cache",
 		"block-read-cache-size", "block-read-cache-mem-ratio", "no-implicit-dir",
-		"attr-cache-ttl", "inode-cache-limit", "inode-eviction-interval", "http-timeout"} {
+		"attr-cache-ttl", "inode-cache-limit", "inode-cache-ttl", "inode-eviction-interval", "http-timeout"} {
 		flagCategories[f] = "tuning"
 	}
 
@@ -382,6 +387,7 @@ func PopulateFlags(c *cli.Context) (ret *FlagStorage) {
 		ExplicitDir:            c.Bool("no-implicit-dir"),
 		AttrCacheTTL:           c.Duration("attr-cache-ttl"),
 		InodeCacheLimit:        c.Uint64("inode-cache-limit"),
+		InodeCacheTTL:          c.Duration("inode-cache-ttl"),
 		InodeEvictionInterval:  c.Duration("inode-eviction-interval"),
 		HTTPTimeout:            c.Duration("http-timeout"),
 

@@ -103,9 +103,10 @@ Directory listings cache object metadata separately from the live inode tree.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--attr-cache-ttl` | `5m` | Metadata and directory-entry freshness, including go-fuse's `EntryTimeout` and `AttrTimeout`. |
-| `--inode-cache-limit` | `0` | Soft target for live inodes, including the root; zero disables eviction. |
-| `--inode-eviction-interval` | `5m` | Interval between inode invalidation passes when a nonzero limit is configured. |
+| `--attr-cache-ttl` | `1s` | Metadata and directory-entry freshness, including go-fuse's `EntryTimeout` and `AttrTimeout`. |
+| `--inode-cache-limit` | `0` | Soft target for live inodes, including the root; zero disables eviction by count. |
+| `--inode-cache-ttl` | `0` | Invalidate inodes idle for this duration; zero disables TTL cleanup. |
+| `--inode-eviction-interval` | `30m` | Interval between inode invalidation passes when either count or TTL cleanup is enabled. |
 | `--block-read-cache` | Off | Enables the optional in-memory block read-ahead cache. |
 | `--cache` | Off | Enables the external catfs disk data cache; requires catfs and `-o allow_other`. |
 
@@ -116,8 +117,9 @@ request has been consumed. Seeking restores cached reads. This preserves
 small-file caching while avoiding cache churn during large scans.
 
 `--attr-cache-ttl` replaces the former `--stat-cache-ttl` and `--type-cache-ttl`
-options. `--inode-cache-ttl` has also been removed. Metadata TTLs affect how soon
-external changes can be discovered; they do not impose a memory limit.
+options. `--inode-cache-ttl` controls idle inode cleanup separately from metadata
+freshness. Metadata TTLs affect how soon external changes can be discovered;
+they do not impose a memory limit.
 
 To request a target of one million inodes with checks every 30 seconds:
 
@@ -125,17 +127,45 @@ To request a target of one million inodes with checks every 30 seconds:
 goofys --inode-cache-limit 1000000 --inode-eviction-interval 30s bucket /mountpoint
 ```
 
-When the count exceeds the target, Goofys sends `NotifyEntry` invalidations for
-the oldest eligible entries. Entries must have been idle for at least one
-interval. Open files, open directories, mount anchors, and directories with
-live children are skipped. Recency reflects requests received by Goofys;
-accesses satisfied entirely by kernel caches are invisible.
+TTL cleanup can run independently or together with the count limit:
+
+```sh
+goofys --inode-cache-limit 1000000 --inode-cache-ttl 10m --inode-eviction-interval 30s bucket /mountpoint
+```
+
+Goofys sends `NotifyEntry` invalidations for eligible entries that have exceeded
+their idle TTL, regardless of the inode count. When the count exceeds its target,
+it also invalidates the oldest eligible entries needed to cover the remaining
+excess. Count-based candidates must have been idle for at least one interval;
+TTL candidates expire after `--inode-cache-ttl`, even when it is shorter than that
+interval. Expiration is checked on each pass, rather than at an exact deadline.
+
+Open files, open directories, mount anchors, and directories with live children
+are skipped by both policies. Recency reflects requests received by Goofys;
+accesses satisfied entirely by kernel caches are invisible. Notifications do not
+reset the last-access time. Pinned entries are retried no more often than once
+per cleanup interval, and an entry is notified only once within a pass.
+
+**Aggressive inode TTLs can reduce performance.** When the kernel reclaims an
+invalidated file inode, its kernel page cache is lost. Subsequent access requires
+fresh lookups and may require additional S3 metadata requests and downloading
+file data again. Short TTLs can therefore slow repeated listings and reads,
+especially with remote storage. Choose a TTL that allows reuse between accesses,
+or leave `--inode-cache-ttl=0` to disable TTL cleanup.
 
 The kernel decides when to send FORGET and release lookup references, so this
 is a soft target. Notifications do not guarantee immediate removal, and pinned
 entries can keep the count above the target. The limit does not bound listing
-metadata, data buffers, or total process memory. Invalidation passes above the
-target normally log `inode cache: observed=... limit=... invalidated=...` at INFO.
+metadata, data buffers, or total process memory. Active invalidation passes
+normally log `inode cache: observed=... limit=... invalidated=... ttl=... expired=...`
+at INFO, including the number of successful TTL invalidations.
+
+At startup, each enabled policy logs its configuration at INFO, for example:
+
+```text
+inode cache: LRU cleanup enabled limit=1000000 interval=30s
+inode cache: TTL cleanup enabled ttl=10m0s interval=30s
+```
 
 Send `kill -USR1 <pid>` to log `Current state: <json>` at INFO. The JSON is compact
 and occupies one log line; it includes the live tree's inode count, goroutine

@@ -49,14 +49,20 @@ func TestInodeCacheFlags(t *testing.T) {
 		name     string
 		args     []string
 		limit    uint64
+		ttl      time.Duration
 		interval time.Duration
 		invalid  bool
 	}{
-		{name: "defaults", interval: 5 * time.Minute},
+		{name: "defaults", interval: 30 * time.Minute},
 		{name: "custom", args: []string{"--inode-cache-limit=200", "--inode-eviction-interval=30s"}, limit: 200, interval: 30 * time.Second},
-		{name: "disabled", args: []string{"--inode-cache-limit=0"}, interval: 5 * time.Minute},
+		{name: "ttl only", args: []string{"--inode-cache-ttl=10m"}, ttl: 10 * time.Minute, interval: 30 * time.Minute},
+		{name: "both policies", args: []string{"--inode-cache-limit=200", "--inode-cache-ttl=10m"}, limit: 200, ttl: 10 * time.Minute, interval: 30 * time.Minute},
+		{name: "ttl disabled", args: []string{"--inode-cache-ttl=0s"}, interval: 30 * time.Minute},
+		{name: "disabled", args: []string{"--inode-cache-limit=0"}, interval: 30 * time.Minute},
 		{name: "disabled with zero interval", args: []string{"--inode-cache-limit=0", "--inode-eviction-interval=0s"}},
 		{name: "zero interval", args: []string{"--inode-cache-limit=1", "--inode-eviction-interval=0s"}, invalid: true},
+		{name: "ttl with zero interval", args: []string{"--inode-cache-ttl=10m", "--inode-eviction-interval=0s"}, invalid: true},
+		{name: "negative ttl", args: []string{"--inode-cache-ttl=-1s"}, invalid: true},
 		{name: "negative interval", args: []string{"--inode-eviction-interval=-1s"}, invalid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,8 +77,8 @@ func TestInodeCacheFlags(t *testing.T) {
 					}
 					return nil
 				}
-				if flags == nil || flags.InodeCacheLimit != tc.limit || flags.InodeEvictionInterval != tc.interval {
-					t.Fatalf("flags=%+v; want limit=%d interval=%v", flags, tc.limit, tc.interval)
+				if flags == nil || flags.InodeCacheLimit != tc.limit || flags.InodeCacheTTL != tc.ttl || flags.InodeEvictionInterval != tc.interval {
+					t.Fatalf("flags=%+v; want limit=%d ttl=%v interval=%v", flags, tc.limit, tc.ttl, tc.interval)
 				}
 				return nil
 			}

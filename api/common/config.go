@@ -58,6 +58,7 @@ type FlagStorage struct {
 	BlockReadCacheMemRatio float64
 	AttrCacheTTL           time.Duration
 	InodeCacheLimit        uint64
+	InodeCacheTTL          time.Duration
 	InodeEvictionInterval  time.Duration
 	HTTPTimeout            time.Duration
 
@@ -72,8 +73,11 @@ type FlagStorage struct {
 }
 
 func (flags *FlagStorage) ValidateInodeCache() error {
-	if flags.InodeEvictionInterval < 0 || (flags.InodeCacheLimit != 0 && flags.InodeEvictionInterval == 0) {
-		return fmt.Errorf("--inode-eviction-interval must be positive when --inode-cache-limit is enabled")
+	if flags.InodeCacheTTL < 0 {
+		return fmt.Errorf("--inode-cache-ttl must not be negative")
+	}
+	if flags.InodeEvictionInterval < 0 || ((flags.InodeCacheLimit != 0 || flags.InodeCacheTTL != 0) && flags.InodeEvictionInterval == 0) {
+		return fmt.Errorf("--inode-eviction-interval must be positive when inode cleanup is enabled")
 	}
 	return nil
 }
